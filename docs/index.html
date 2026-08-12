@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real-Time Fraud Detection Platform</title>
+<meta name="description" content="Terraform skeleton for a sub-second real-time fraud detection pipeline on AWS.">
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --bg-alt: #12151c;
+    --fg: #e6e8ee;
+    --fg-dim: #9aa3b2;
+    --accent: #5ec8f2;
+    --accent-2: #7ee787;
+    --border: #232733;
+    --card: #151922;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f7f8fa;
+      --bg-alt: #ffffff;
+      --fg: #1b1f27;
+      --fg-dim: #5b6472;
+      --accent: #0969da;
+      --accent-2: #1a7f37;
+      --border: #d9dde3;
+      --card: #ffffff;
+      color-scheme: light;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0b0d12; --bg-alt: #12151c; --fg: #e6e8ee; --fg-dim: #9aa3b2;
+    --accent: #5ec8f2; --accent-2: #7ee787; --border: #232733; --card: #151922;
+    color-scheme: dark;
+  }
+  :root[data-theme="light"] {
+    --bg: #f7f8fa; --bg-alt: #ffffff; --fg: #1b1f27; --fg-dim: #5b6472;
+    --accent: #0969da; --accent-2: #1a7f37; --border: #d9dde3; --card: #ffffff;
+    color-scheme: light;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 3rem 1.5rem 6rem; }
+
+  header.hero { text-align: center; margin-bottom: 3.5rem; }
+  header.hero h1 {
+    font-size: clamp(1.8rem, 4vw, 2.6rem);
+    margin: 0 0 0.6rem;
+    letter-spacing: -0.02em;
+  }
+  header.hero p.tagline { color: var(--fg-dim); font-size: 1.1rem; margin: 0 0 1.4rem; }
+  .badges { display: flex; gap: 0.6rem; justify-content: center; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 0.3rem;
+    font-size: 0.8rem; padding: 0.3rem 0.7rem; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--fg-dim); text-decoration: none;
+  }
+  .badge:hover { border-color: var(--accent); color: var(--accent); }
+
+  h2 {
+    font-size: 1.4rem; margin: 3rem 0 1rem;
+    padding-bottom: 0.5rem; border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 1.1rem; margin: 1.6rem 0 0.6rem; color: var(--accent); }
+  p { color: var(--fg); }
+  code {
+    background: var(--bg-alt); border: 1px solid var(--border);
+    padding: 0.1rem 0.4rem; border-radius: 4px; font-size: 0.9em;
+  }
+  pre {
+    background: var(--bg-alt); border: 1px solid var(--border);
+    border-radius: 8px; padding: 1rem; overflow-x: auto;
+  }
+  pre code { border: none; padding: 0; background: none; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 1rem; margin: 1.2rem 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 1.1rem 1.2rem;
+  }
+  .card h4 { margin: 0 0 0.4rem; font-size: 0.95rem; }
+  .card p { margin: 0; color: var(--fg-dim); font-size: 0.88rem; }
+  .card .tag {
+    display: inline-block; font-size: 0.7rem; color: var(--accent);
+    border: 1px solid var(--accent); border-radius: 4px; padding: 0 0.35rem;
+    margin-bottom: 0.5rem;
+  }
+
+  ol.flow { padding-left: 1.2rem; }
+  ol.flow li { margin-bottom: 0.9rem; }
+  ol.flow b { color: var(--accent-2); }
+
+  .mermaid { background: var(--bg-alt); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; overflow-x: auto; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin: 1rem 0; }
+  th, td { text-align: left; padding: 0.5rem 0.7rem; border-bottom: 1px solid var(--border); }
+  th { color: var(--fg-dim); font-weight: 600; }
+  td code { white-space: nowrap; }
+
+  .callout {
+    border-left: 3px solid var(--accent); background: var(--bg-alt);
+    padding: 0.8rem 1rem; border-radius: 0 8px 8px 0; margin: 1rem 0;
+    font-size: 0.92rem; color: var(--fg-dim);
+  }
+
+  footer { margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--border); text-align: center; color: var(--fg-dim); font-size: 0.85rem; }
+  footer a { color: var(--accent); text-decoration: none; }
+
+  @media (max-width: 600px) {
+    .wrap { padding: 2rem 1.1rem 4rem; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <h1>Real-Time Fraud Detection Platform</h1>
+    <p class="tagline">A Terraform skeleton for sub-second fraud decisions on AWS — SQS/Lambda ingestion, EMR streaming feature engineering, DynamoDB feature store, API Gateway scoring, nightly EMR training.</p>
+    <div class="badges">
+      <a class="badge" href="https://github.com/abhinayrimil/real-time-fraud-detection-platform">GitHub repo</a>
+      <a class="badge" href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/blob/master/LICENSE">MIT license</a>
+      <a class="badge" href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/blob/master/README.md">README</a>
+    </div>
+  </header>
+
+  <section>
+    <h2>What this is</h2>
+    <p>
+      A fintech processing millions of transactions per hour needs a fraud/no-fraud
+      decision <em>before</em> a payment is approved — a sub-second budget, not
+      an offline batch job. This repo is the infrastructure for that: real,
+      <code>terraform validate</code>-clean Terraform across 10 modules, plus
+      runnable Python/PySpark stubs for every Lambda and Spark job in the
+      pipeline. It is <strong>infra + stubs</strong>, not a finished product —
+      the request/response contracts, IAM boundaries, and data flow are real;
+      the actual fraud model and feature logic are left for you to fill in.
+    </p>
+    <div class="callout">
+      Nothing is deployed by default. This is author-only Terraform — <code>terraform apply</code>
+      hasn't been run against a real AWS account as part of building this repo.
+    </div>
+  </section>
+
+  <section>
+    <h2>Architecture</h2>
+    <pre class="mermaid">
+flowchart LR
+    PayAPI[Payment API]
+
+    subgraph Ingestion
+        SQS[(SQS)]
+        IngestLambda[ingest Lambda]
+        RawS3[(S3 raw zone)]
+        SNS{{SNS topic}}
+    end
+
+    subgraph FeatureStore["Feature Store"]
+        FeatureLambda[feature-updater Lambda]
+        DDB[(DynamoDB feature store)]
+    end
+
+    subgraph Streaming["Streaming - long-running EMR"]
+        SparkStream[Structured Streaming job]
+        ParquetS3[(S3 parquet)]
+    end
+
+    subgraph Scoring
+        APIGW[API Gateway - IAM auth]
+        ScoringLambda[scoring Lambda]
+        ModelS3[(S3 model bucket)]
+    end
+
+    subgraph Training["Training - nightly, transient EMR"]
+        EventBridge{{EventBridge schedule}}
+        TrainLambda[trigger Lambda]
+        TrainingJob[Spark MLlib training job]
+    end
+
+    PayAPI -->|transaction| SQS --> IngestLambda
+    IngestLambda --> RawS3
+    IngestLambda --> SNS
+    SNS --> FeatureLambda --> DDB
+    RawS3 --> SparkStream
+    SparkStream --> DDB
+    SparkStream --> ParquetS3
+
+    PayAPI -->|score request| APIGW --> ScoringLambda
+    ScoringLambda --> DDB
+    ScoringLambda --> ModelS3
+    ScoringLambda -->|fraud probability| PayAPI
+
+    EventBridge --> TrainLambda -->|RunJobFlow| TrainingJob
+    ParquetS3 --> TrainingJob
+    RawS3 --> TrainingJob
+    TrainingJob --> ModelS3
+    </pre>
+  </section>
+
+  <section>
+    <h2>How it runs</h2>
+    <p>Four flows, three always-on and one nightly:</p>
+    <ol class="flow">
+      <li><b>Ingest</b> — every transaction: Payment API → SQS → <code>ingest</code> Lambda validates and writes raw JSON to S3 (date/hour partitioned) → publishes SNS → <code>feature_updater</code> Lambda fetches it and upserts a "latest known" item into DynamoDB.</li>
+      <li><b>Streaming features</b> — always-on EMR cluster runs Structured Streaming over the raw S3 zone, computing 5-minute windowed aggregates (transaction count, avg amount per device) with watermarking, writing richer features into the same DynamoDB table plus S3 Parquet for training.</li>
+      <li><b>Scoring</b> — the actual fraud decision, synchronous: Payment API → API Gateway (IAM-authed) → <code>scoring</code> Lambda reads DynamoDB features, loads the MLeap model bundle from S3 (cached across warm invocations), returns <code>{fraud_probability, decision}</code> before the payment is approved.</li>
+      <li><b>Training</b> — nightly, off the hot path: EventBridge cron → <code>training_trigger</code> Lambda calls <code>RunJobFlow</code> → transient EMR cluster runs SQL feature staging + Spark MLlib training + MLeap export → writes the new model version to S3.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Module breakdown</h2>
+    <table>
+      <tr><th>Module</th><th>Owns</th></tr>
+      <tr><td><code>bootstrap</code></td><td>S3 state bucket + DynamoDB lock table — applied once, manually</td></tr>
+      <tr><td><code>network</code></td><td>VPC, private subnets, EMR security group, VPC endpoints (no NAT gateway)</td></tr>
+      <tr><td><code>kms</code></td><td>Shared CMK for every encrypted resource in the stack</td></tr>
+      <tr><td><code>ingestion</code></td><td>SQS + DLQ, ingest Lambda, S3 raw zone, SNS fanout</td></tr>
+      <tr><td><code>streaming-emr</code></td><td>Long-running autoscaling EMR cluster, S3 parquet zone</td></tr>
+      <tr><td><code>feature-store</code></td><td>DynamoDB feature table, feature-updater Lambda</td></tr>
+      <tr><td><code>scoring</code></td><td>API Gateway HTTP API + scoring Lambda + S3 model bucket</td></tr>
+      <tr><td><code>training-emr</code></td><td>EventBridge schedule + transient EMR training cluster</td></tr>
+      <tr><td><code>monitoring</code></td><td>CloudWatch alarms, ops SNS topic, AWS Budgets</td></tr>
+      <tr><td><code>audit</code></td><td>CloudTrail — management + S3 data events</td></tr>
+      <tr><td><code>platform</code></td><td>Composes every module above for one environment</td></tr>
+    </table>
+    <p style="color:var(--fg-dim); font-size:0.9rem;">Each of <code>envs/dev</code>, <code>envs/staging</code>, <code>envs/prod</code> instantiates <code>platform</code> once, with environment-specific instance counts, spot pricing, multi-master, and provisioned-concurrency knobs.</p>
+  </section>
+
+  <section>
+    <h2>What was hardened, and why</h2>
+    <div class="grid">
+      <div class="card">
+        <span class="tag">Security</span>
+        <h4>KMS + TLS-only everywhere</h4>
+        <p>Every S3 bucket, SQS queue, SNS topic, and DynamoDB table encrypted under one shared CMK. Bucket policies deny non-TLS requests. No NAT gateway — EMR reaches AWS APIs via VPC endpoints instead, off the public internet.</p>
+      </div>
+      <div class="card">
+        <span class="tag">Security</span>
+        <h4>Scoped IAM, not managed defaults</h4>
+        <p>EMR EC2 instance roles are hand-scoped to the exact buckets/table each cluster touches — not the broad AWS-managed <code>AmazonElasticMapReduceforEC2Role</code>. Scoring API is IAM-authed and throttled.</p>
+      </div>
+      <div class="card">
+        <span class="tag">High availability</span>
+        <h4>No single point of failure on the hot path</h4>
+        <p>Optional EMR multi-master (3 master nodes, on by default in prod) removes the streaming cluster's SPOF. Ingest Lambda is idempotent — safe under SQS redelivery if it dies between the S3 write and the SNS publish.</p>
+      </div>
+      <div class="card">
+        <span class="tag">Cost</span>
+        <h4>Pay for what's actually used</h4>
+        <p>On-demand DynamoDB billing, spot task nodes, S3 lifecycle tiering to IA/Glacier, scheduled (not flat 24/7) provisioned concurrency for the scoring Lambda in prod, explicit CloudWatch log retention, AWS Budgets wired to the ops SNS topic.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Deploying it</h2>
+    <p>Prerequisites: an AWS account, credentials configured, Terraform &gt;= 1.5.</p>
+    <pre><code># 1. Bootstrap the state backend (once, manually)
+cd terraform/bootstrap
+terraform init
+terraform apply -var="account_suffix=&lt;your-account-id&gt;"
+
+# 2. Point an environment at that backend
+cd ../envs/dev
+cp backend.hcl.example backend.hcl   # fill in bucket/table names from step 1
+terraform init -backend-config=backend.hcl
+
+# 3. Review and apply
+terraform plan
+terraform apply</code></pre>
+    <p style="color:var(--fg-dim); font-size:0.9rem;">Repeat for <code>staging</code> and <code>prod</code> — each has its own <code>backend.hcl</code> and <code>terraform.tfvars</code>. Full details in the <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/blob/master/README.md" style="color:var(--accent)">README</a>.</p>
+  </section>
+
+  <footer>
+    MIT licensed. <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform">View source on GitHub</a>.
+  </footer>
+
+</div>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'
+  });
+</script>
+</body>
+</html>
