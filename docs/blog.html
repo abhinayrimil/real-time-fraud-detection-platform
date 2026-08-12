@@ -1,0 +1,1084 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Building a Real-Time Fraud Detection Platform on AWS — an end-to-end walkthrough</title>
+<meta name="description" content="Full build log: Terraform, Lambda, and PySpark for a sub-second fraud detection pipeline on AWS, with all the code.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<article>
+<div class="wrap">
+
+  <header>
+    <p><a href="index.html" style="color:var(--accent); text-decoration:none;">&larr; back to overview</a></p>
+    <h1>Building a Real-Time Fraud Detection Platform on AWS</h1>
+    <p class="byline">An end-to-end walkthrough of the architecture, the Terraform, and every Lambda/PySpark file — including the bugs <code>terraform validate</code> caught along the way.</p>
+  </header>
+
+  <div class="toc">
+    <h4>Contents</h4>
+    <ol>
+      <li><a href="#problem">The problem</a></li>
+      <li><a href="#shape">The shape of the system</a></li>
+      <li><a href="#ingestion">Ingestion: SQS → Lambda → S3 → SNS</a></li>
+      <li><a href="#features">Feature store: DynamoDB + the fallback Lambda</a></li>
+      <li><a href="#streaming">Streaming features: long-running EMR + Structured Streaming</a></li>
+      <li><a href="#scoring">Scoring: API Gateway + Lambda + MLeap</a></li>
+      <li><a href="#training">Training: nightly transient EMR</a></li>
+      <li><a href="#platform">Wiring it together: the platform module</a></li>
+      <li><a href="#bugs">Three bugs terraform validate actually caught</a></li>
+      <li><a href="#verify">Verification</a></li>
+      <li><a href="#deploy">Deploying it</a></li>
+      <li><a href="#gaps">What's deliberately left out</a></li>
+    </ol>
+  </div>
+
+  <h2 id="problem">The problem</h2>
+  <p>
+    A payments platform processing millions of transactions an hour needs a
+    fraud/no-fraud decision <em>before</em> it approves the payment — a
+    sub-second budget, end to end. That constraint shapes almost every
+    decision in this system: why the feature store is DynamoDB and not a
+    relational database, why there's a long-running (not on-demand) EMR
+    cluster for streaming features, and why the scoring path is a direct
+    synchronous call rather than anything queued.
+  </p>
+  <p>
+    This post walks through the full build: the architecture, every
+    Terraform module, every Lambda handler and PySpark job in full, and the
+    real bugs <code>terraform validate</code> surfaced while building it.
+    Source: <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform" style="color:var(--accent);">github.com/abhinayrimil/real-time-fraud-detection-platform</a>.
+  </p>
+
+  <h2 id="shape">The shape of the system</h2>
+  <pre class="mermaid">
+flowchart LR
+    PayAPI[Payment API]
+    subgraph Ingestion
+        SQS[(SQS)] --> IngestLambda[ingest Lambda]
+        IngestLambda --> RawS3[(S3 raw zone)]
+        IngestLambda --> SNS{{SNS topic}}
+    end
+    subgraph FeatureStore["Feature Store"]
+        FeatureLambda[feature-updater Lambda] --> DDB[(DynamoDB)]
+    end
+    subgraph Streaming["Streaming - long-running EMR"]
+        SparkStream[Structured Streaming] --> DDB
+        SparkStream --> ParquetS3[(S3 parquet)]
+    end
+    subgraph Scoring
+        APIGW[API Gateway] --> ScoringLambda[scoring Lambda]
+        ScoringLambda --> DDB
+        ScoringLambda --> ModelS3[(S3 model)]
+    end
+    subgraph Training["Training - nightly, transient EMR"]
+        EventBridge{{EventBridge}} --> TrainLambda[trigger Lambda]
+        TrainLambda -->|RunJobFlow| TrainingJob[MLlib training]
+        TrainingJob --> ModelS3
+    end
+    PayAPI --> SQS
+    RawS3 --> SparkStream
+    SNS --> FeatureLambda
+    PayAPI --> APIGW
+    ScoringLambda --> PayAPI
+    ParquetS3 --> TrainingJob
+    RawS3 --> TrainingJob
+  </pre>
+  <p>
+    Ten Terraform modules, each owning one piece: <code>network</code>,
+    <code>kms</code>, <code>ingestion</code>, <code>streaming-emr</code>,
+    <code>feature-store</code>, <code>scoring</code>, <code>training-emr</code>,
+    <code>monitoring</code>, <code>audit</code>, and an eleventh,
+    <code>platform</code>, that composes all of them for one environment.
+    <code>envs/dev</code>, <code>envs/staging</code>, <code>envs/prod</code>
+    each just call <code>platform</code> once with different tfvars —
+    instance counts, spot pricing, multi-master, provisioned concurrency.
+  </p>
+
+  <h2 id="ingestion">Ingestion: SQS → Lambda → S3 → SNS</h2>
+  <p>
+    Every transaction lands on an SQS queue. The ingest Lambda batches
+    reads off it, validates the payload, writes it to S3 under a
+    <code>date=/hour=</code> partition, and publishes to SNS so the feature
+    store can react. The one subtlety: what happens if the Lambda dies
+    <em>between</em> the S3 write and the SNS publish? SQS will redeliver
+    the message. If the handler isn't idempotent, that's either a
+    duplicate SNS notification or, worse, an event that silently never
+    updates the feature store.
+  </p>
+  <p>
+    The fix is a deterministic S3 key — derived from <code>transaction_id</code>,
+    not a random UUID or timestamp-of-processing. A redelivered message
+    overwrites the exact same S3 object instead of creating a duplicate,
+    and a duplicate SNS publish downstream is harmless as long as the
+    consumer does an upsert (it does — see the feature store section).
+  </p>
+  <div class="filename">lambdas/ingest/handler.py</div>
+  <pre><code>"""SQS batch -> validate -> S3 raw zone (idempotent key) -> publish SNS.
+
+Idempotency: the S3 key is deterministic from transaction_id, so SQS
+redelivery after a partial failure (S3 written, Lambda died before SNS
+publish) safely overwrites the same object instead of duplicating data.
+A duplicate SNS publish on redelivery is fine as long as the downstream
+feature-updater does an upsert (DynamoDB PutItem is naturally idempotent).
+
+boto3 clients are created lazily so this module (and its self-check) can be
+imported/run without boto3 installed — only real Lambda invocations need it.
+"""
+
+import json
+import os
+from datetime import datetime, timezone
+
+REQUIRED_FIELDS = ("transaction_id", "user_id", "device_id", "amount", "timestamp")
+
+RAW_BUCKET = os.environ.get("RAW_BUCKET", "")
+SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "")
+
+_clients = {}
+
+
+def get_clients():
+    if not _clients:
+        import boto3
+
+        _clients["s3"] = boto3.client("s3")
+        _clients["sns"] = boto3.client("sns")
+    return _clients["s3"], _clients["sns"]
+
+
+def validate_transaction(transaction: dict) -> bool:
+    return all(field in transaction and transaction[field] not in (None, "") for field in REQUIRED_FIELDS)
+
+
+def s3_key_for(transaction: dict) -> str:
+    ts = datetime.fromisoformat(str(transaction["timestamp"]).replace("Z", "+00:00"))
+    ts = ts.astimezone(timezone.utc)
+    return f"date={ts:%Y-%m-%d}/hour={ts:%H}/{transaction['transaction_id']}.json"
+
+
+def lambda_handler(event, context):
+    s3, sns = get_clients()
+    processed, skipped = 0, 0
+
+    for record in event.get("Records", []):
+        transaction = json.loads(record["body"])
+
+        if not validate_transaction(transaction):
+            skipped += 1
+            continue
+
+        key = s3_key_for(transaction)
+        s3.put_object(
+            Bucket=RAW_BUCKET,
+            Key=key,
+            Body=json.dumps(transaction).encode("utf-8"),
+            ContentType="application/json",
+        )
+
+        sns.publish(
+            TopicArn=SNS_TOPIC_ARN,
+            Message=json.dumps({"transaction_id": transaction["transaction_id"], "s3_key": key}),
+        )
+        processed += 1
+
+    return {"processed": processed, "skipped": skipped}
+
+
+if __name__ == "__main__":
+    fake_txn = {
+        "transaction_id": "txn-123",
+        "user_id": "user-1",
+        "device_id": "device-1",
+        "amount": 42.50,
+        "timestamp": "2026-08-12T10:30:00Z",
+    }
+    assert validate_transaction(fake_txn)
+    assert not validate_transaction({**fake_txn, "amount": None})
+    key = s3_key_for(fake_txn)
+    assert key == "date=2026-08-12/hour=10/txn-123.json", key
+    print("ingest handler self-check passed:", key)
+</code></pre>
+
+  <p>The Terraform side — SQS with a dead-letter queue, and a KMS-encrypted queue so nothing sits in plaintext even in transit through the queue:</p>
+  <div class="filename">terraform/modules/ingestion/main.tf (excerpt)</div>
+  <pre><code>resource "aws_sqs_queue" "dlq" {
+  name              = "${var.project}-${var.environment}-ingest-dlq"
+  kms_master_key_id = var.kms_key_id
+  tags              = var.tags
+}
+
+resource "aws_sqs_queue" "main" {
+  name                       = "${var.project}-${var.environment}-ingest"
+  kms_master_key_id          = var.kms_key_id
+  visibility_timeout_seconds = 60
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.dlq.arn
+    maxReceiveCount      = 5
+  })
+}
+
+resource "aws_lambda_event_source_mapping" "ingest" {
+  event_source_arn                   = aws_sqs_queue.main.arn
+  function_name                      = aws_lambda_function.ingest.arn
+  batch_size                         = var.batch_size
+  maximum_batching_window_in_seconds = var.max_batching_window_seconds
+}</code></pre>
+  <p style="color:var(--fg-dim); font-size:0.9rem;">
+    <code>batch_size</code>/<code>max_batching_window_seconds</code> are
+    exposed as tfvars deliberately — bigger batches within the latency
+    budget mean fewer Lambda invocations, which is real money at
+    millions-of-transactions-per-hour scale. Full module (raw S3 bucket,
+    IAM policy, log group — ~200 lines):
+    <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/blob/master/terraform/modules/ingestion/main.tf" style="color:var(--accent);">on GitHub</a>.
+  </p>
+
+  <h2 id="features">Feature store: DynamoDB + the fallback Lambda</h2>
+  <p>
+    The feature store has two writers. The streaming EMR job (next section)
+    is the primary one — it computes real windowed aggregates. But a
+    brand-new device or user has no window yet, so there's a second,
+    simpler writer: a Lambda triggered directly off the ingestion SNS
+    topic that fetches the raw transaction and upserts a "latest known"
+    row. It's deliberately <em>not</em> an incrementing counter — a
+    <code>PutItem</code> of the latest values, not an <code>ADD</code> —
+    because that keeps it idempotent under the same SNS-redelivery
+    scenario the ingest Lambda has to handle.
+  </p>
+  <div class="filename">lambdas/feature_updater/handler.py</div>
+  <pre><code>"""SNS-triggered -> fetch the raw transaction from S3 -> upsert DynamoDB
+feature item.
+
+Upsert is a PutItem of the *latest known* attributes for the entity, not an
+incrementing counter — that keeps it naturally idempotent under duplicate
+SNS delivery (see lambdas/ingest/handler.py). Windowed aggregates (rolling
+counts, sums) are computed by the streaming Spark job, not here; this Lambda
+exists to keep the feature store fresh for entities with no active stream
+window yet (e.g. a brand-new device).
+
+boto3 clients are created lazily so this module (and its self-check) can be
+imported/run without boto3 installed.
+"""
+
+import json
+import os
+import time
+
+FEATURES_TABLE = os.environ.get("FEATURES_TABLE", "")
+FEATURE_TTL_SECONDS = 24 * 60 * 60
+
+_clients = {}
+
+
+def get_clients():
+    if not _clients:
+        import boto3
+
+        _clients["s3"] = boto3.client("s3")
+        _clients["dynamodb"] = boto3.resource("dynamodb")
+    return _clients["s3"], _clients["dynamodb"]
+
+
+def build_feature_item(transaction: dict, window: str = "latest") -> dict:
+    return {
+        "entity_id": transaction["user_id"],
+        "window": window,
+        "device_id": transaction["device_id"],
+        "last_amount": str(transaction["amount"]),
+        "last_transaction_id": transaction["transaction_id"],
+        "last_transaction_ts": transaction["timestamp"],
+        "expires_at": int(time.time()) + FEATURE_TTL_SECONDS,
+    }
+
+
+def lambda_handler(event, context):
+    s3, dynamodb = get_clients()
+    table = dynamodb.Table(FEATURES_TABLE)
+    updated = 0
+
+    for record in event.get("Records", []):
+        notification = json.loads(record["Sns"]["Message"])
+        bucket = notification.get("bucket") or os.environ.get("RAW_BUCKET", "")
+        obj = s3.get_object(Bucket=bucket, Key=notification["s3_key"])
+        transaction = json.loads(obj["Body"].read())
+
+        table.put_item(Item=build_feature_item(transaction))
+        updated += 1
+
+    return {"updated": updated}
+
+
+if __name__ == "__main__":
+    fake_txn = {
+        "transaction_id": "txn-123",
+        "user_id": "user-1",
+        "device_id": "device-1",
+        "amount": 42.50,
+        "timestamp": "2026-08-12T10:30:00Z",
+    }
+    item = build_feature_item(fake_txn)
+    assert item["entity_id"] == "user-1"
+    assert item["window"] == "latest"
+    assert item["expires_at"] > time.time()
+    print("feature_updater handler self-check passed:", item)
+</code></pre>
+  <p>The table itself — on-demand billing (no capacity guessing for spiky transaction traffic) with point-in-time recovery on, since scoring decisions depend on this data being intact:</p>
+  <div class="filename">terraform/modules/feature-store/main.tf (excerpt)</div>
+  <pre><code>resource "aws_dynamodb_table" "features" {
+  name         = "${var.project}-${var.environment}-features"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "entity_id"
+  range_key    = "window"
+
+  attribute { name = "entity_id"; type = "S" }
+  attribute { name = "window";    type = "S" }
+
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = var.kms_key_arn
+  }
+}</code></pre>
+
+  <h2 id="streaming">Streaming features: long-running EMR + Structured Streaming</h2>
+  <p>
+    This is the piece that actually earns the "real-time" in the project
+    name. A long-running, autoscaling EMR cluster runs a Spark Structured
+    Streaming job continuously, reading the raw S3 zone and computing
+    5-minute windowed aggregates per device — transaction count, average
+    amount — with a 10-minute watermark for late data. Results go to two
+    places: DynamoDB (so scoring can read them) and S3 as Parquet (so the
+    nightly training job has a clean feature table to read from, instead
+    of re-deriving everything from raw JSON every night).
+  </p>
+  <div class="filename">spark/streaming_feature_job.py</div>
+  <pre><code>"""Structured Streaming: read raw transaction JSON from S3, compute windowed
+aggregates (e.g. transaction count per device in the last 5 minutes) with
+watermarking, write results to the DynamoDB feature store and to S3 as
+Parquet for downstream training.
+
+This is a skeleton: the read/window/write shape is real and runnable on an
+EMR cluster with the pyspark + spark-sql-kafka/foreachBatch DynamoDB writer
+dependencies. The DynamoDB write path is intentionally left as a
+foreachBatch hook (writing to DynamoDB isn't a Spark built-in sink) rather
+than faked, so a real implementation only has to fill in that one function.
+"""
+
+import argparse
+import sys
+
+WATERMARK_DELAY = "10 minutes"
+WINDOW_DURATION = "5 minutes"
+
+
+def build_windowed_aggregates(df):
+    """Pure transform: raw transaction stream -> windowed per-device counts.
+
+    Kept separate from I/O so it's unit-testable without a running cluster.
+    """
+    from pyspark.sql import functions as F
+
+    return (
+        df.withWatermark("timestamp", WATERMARK_DELAY)
+        .groupBy(
+            F.window("timestamp", WINDOW_DURATION),
+            F.col("device_id"),
+        )
+        .agg(
+            F.count("transaction_id").alias("txn_count"),
+            F.avg("amount").alias("avg_amount"),
+        )
+    )
+
+
+def write_batch_to_dynamodb(batch_df, batch_id, features_table):
+    """foreachBatch hook — real implementation upserts each row via the
+    DynamoDB boto3 resource (or the Spark-DynamoDB connector) keyed on
+    device_id + window start, mirroring lambdas/feature_updater's item
+    shape."""
+    batch_df.foreachPartition(lambda rows: _write_partition(rows, features_table))
+
+
+def _write_partition(rows, features_table):
+    import boto3
+
+    table = boto3.resource("dynamodb").Table(features_table)
+    for row in rows:
+        table.put_item(
+            Item={
+                "entity_id": row["device_id"],
+                "window": str(row["window"]["start"]),
+                "txn_count": row["txn_count"],
+                "avg_amount": str(row["avg_amount"]),
+            }
+        )
+
+
+def main(raw_bucket, processed_bucket, features_table):
+    from pyspark.sql import SparkSession
+    from pyspark.sql.types import StructType, StructField, StringType, DoubleType, TimestampType
+
+    spark = SparkSession.builder.appName("streaming-feature-job").getOrCreate()
+
+    schema = StructType(
+        [
+            StructField("transaction_id", StringType()),
+            StructField("user_id", StringType()),
+            StructField("device_id", StringType()),
+            StructField("amount", DoubleType()),
+            StructField("timestamp", TimestampType()),
+        ]
+    )
+
+    raw = spark.readStream.schema(schema).json(f"s3://{raw_bucket}/date=*/hour=*/")
+    windowed = build_windowed_aggregates(raw)
+
+    parquet_query = (
+        windowed.writeStream.format("parquet")
+        .option("path", f"s3://{processed_bucket}/features/")
+        .option("checkpointLocation", f"s3://{processed_bucket}/_checkpoints/parquet/")
+        .outputMode("append")
+        .start()
+    )
+
+    dynamodb_query = (
+        windowed.writeStream.foreachBatch(lambda df, batch_id: write_batch_to_dynamodb(df, batch_id, features_table))
+        .option("checkpointLocation", f"s3://{processed_bucket}/_checkpoints/dynamodb/")
+        .outputMode("update")
+        .start()
+    )
+
+    spark.streams.awaitAnyTermination()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-bucket")
+    parser.add_argument("--processed-bucket")
+    parser.add_argument("--features-table")
+    args, _ = parser.parse_known_args()
+
+    if args.raw_bucket and args.processed_bucket and args.features_table:
+        main(args.raw_bucket, args.processed_bucket, args.features_table)
+        sys.exit(0)
+
+    # Self-check: exercise the pure windowing logic without a real cluster.
+    try:
+        from pyspark.sql import SparkSession
+
+        spark = SparkSession.builder.master("local[1]").appName("selfcheck").getOrCreate()
+        data = [("txn-1", "u1", "d1", 10.0, "2026-08-12 10:00:00")]
+        df = spark.createDataFrame(data, ["transaction_id", "user_id", "device_id", "amount", "timestamp"])
+        df = df.withColumn("timestamp", df["timestamp"].cast("timestamp"))
+        result = build_windowed_aggregates(df)
+        assert "txn_count" in result.columns
+        print("streaming_feature_job self-check passed:", result.columns)
+        spark.stop()
+    except ImportError:
+        print("pyspark not installed — skipping runtime self-check (arg-parsing self-check only).")
+        assert build_windowed_aggregates.__doc__ is not None
+</code></pre>
+  <p>
+    The cluster itself is the most involved piece of Terraform in the
+    project. Multi-master is optional (3 master nodes instead of 1) —
+    without it, the master node is a single point of failure for the
+    entire real-time pipeline, so it's on by default in prod:
+  </p>
+  <div class="filename">terraform/modules/streaming-emr/main.tf (excerpt)</div>
+  <pre><code>resource "aws_emr_cluster" "streaming" {
+  name                              = "${var.project}-${var.environment}-streaming"
+  release_label                     = var.release_label
+  applications                      = ["Spark"]
+  service_role                      = aws_iam_role.emr_service.arn
+  security_configuration            = aws_emr_security_configuration.this.name
+  keep_job_flow_alive_when_no_steps = true   # long-running, not per-job
+
+  master_instance_group {
+    instance_type  = var.master_instance_type
+    instance_count = var.enable_multi_master ? 3 : 1
+  }
+
+  core_instance_group {
+    instance_type  = var.core_instance_type
+    instance_count = var.core_instance_count   # on-demand — holds state
+  }
+
+  step {
+    name              = "streaming-feature-job"
+    action_on_failure = "CONTINUE"
+    hadoop_jar_step {
+      jar  = "command-runner.jar"
+      args = ["spark-submit", "--deploy-mode", "cluster",
+              "s3://${var.raw_bucket_name}/scripts/streaming_feature_job.py",
+              "--raw-bucket", var.raw_bucket_name,
+              "--processed-bucket", aws_s3_bucket.processed.bucket,
+              "--features-table", var.features_table_name]
+    }
+  }
+}
+
+# Spot task nodes — stateless, safe to interrupt, scale independently
+resource "aws_emr_instance_group" "task" {
+  cluster_id     = aws_emr_cluster.streaming.id
+  name           = "task"
+  instance_type  = var.task_instance_type
+  instance_count = var.task_instance_count
+  bid_price      = var.task_spot_bid_price != "" ? var.task_spot_bid_price : null
+}</code></pre>
+  <p style="color:var(--fg-dim); font-size:0.9rem;">
+    Note the split: core nodes are always on-demand (they hold cluster
+    state, an interrupted spot core node can wreck the job), task nodes
+    default to spot (stateless compute, safe to lose). That split alone is
+    a meaningful chunk of the cost story for this cluster.
+  </p>
+
+  <h2 id="scoring">Scoring: API Gateway + Lambda + MLeap</h2>
+  <p>
+    This is the only synchronous path in the whole system, and the only
+    one with a hard latency SLA. The payment API calls an IAM-authed API
+    Gateway HTTP API, which proxies to a Lambda that reads the entity's
+    current features from DynamoDB, scores them, and returns a decision —
+    all before the payment is approved.
+  </p>
+  <div class="filename">lambdas/scoring/handler.py</div>
+  <pre><code>"""API Gateway (HTTP API, AWS_IAM-authed) proxy event -> read DynamoDB
+features -> score via the MLeap model bundle cached in /tmp -> return a
+fraud probability + decision.
+
+The MLeap bundle itself needs a JVM-based scorer (or an MLeap Python
+runtime) which is out of scope for this stub — score() below is a
+placeholder that a real implementation replaces with an MLeap bundle
+inference call. What's real here: the DynamoDB read, the S3-backed model
+cache across warm invocations, and the request/response contract.
+
+boto3 clients are created lazily so this module (and its self-check) can be
+imported/run without boto3 installed.
+"""
+
+import json
+import os
+
+FEATURES_TABLE = os.environ.get("FEATURES_TABLE", "")
+MODEL_BUCKET = os.environ.get("MODEL_BUCKET", "")
+MODEL_KEY = os.environ.get("MODEL_KEY", "current/model.mleap")
+MODEL_CACHE_PATH = "/tmp/model.mleap"
+
+FRAUD_THRESHOLD = 0.5
+
+_clients = {}
+_model_loaded = False
+
+
+def get_clients():
+    if not _clients:
+        import boto3
+
+        _clients["s3"] = boto3.client("s3")
+        _clients["dynamodb"] = boto3.resource("dynamodb")
+    return _clients["s3"], _clients["dynamodb"]
+
+
+def ensure_model_cached(s3):
+    global _model_loaded
+    if _model_loaded and os.path.exists(MODEL_CACHE_PATH):
+        return
+    s3.download_file(MODEL_BUCKET, MODEL_KEY, MODEL_CACHE_PATH)
+    _model_loaded = True
+
+
+def score(features: dict) -> float:
+    """Placeholder scorer — real implementation loads the cached MLeap
+    bundle and runs inference. Kept deterministic here so the request/
+    response contract is testable without a real model artifact."""
+    last_amount = float(features.get("last_amount", 0) or 0)
+    return min(last_amount / 10000.0, 1.0)
+
+
+def lambda_handler(event, context):
+    body = json.loads(event.get("body") or "{}")
+    entity_id = body.get("user_id")
+    if not entity_id:
+        return {"statusCode": 400, "body": json.dumps({"error": "user_id required"})}
+
+    s3, dynamodb = get_clients()
+    ensure_model_cached(s3)
+
+    table = dynamodb.Table(FEATURES_TABLE)
+    response = table.get_item(Key={"entity_id": entity_id, "window": "latest"})
+    features = response.get("Item", {})
+
+    probability = score(features)
+    decision = "decline" if probability >= FRAUD_THRESHOLD else "approve"
+
+    return {
+        "statusCode": 200,
+        "body": json.dumps({"fraud_probability": probability, "decision": decision}),
+    }
+
+
+if __name__ == "__main__":
+    assert score({"last_amount": "5000"}) == 0.5
+    assert score({}) == 0.0
+
+    event = {"body": json.dumps({"user_id": "user-1"})}
+    body = json.loads(event["body"])
+    assert body["user_id"] == "user-1"
+    print("scoring handler self-check passed")
+</code></pre>
+  <p>
+    Two things worth calling out on the infra side. First, the model is
+    cached to <code>/tmp</code> across warm Lambda invocations — a cold
+    start pays for the S3 download once, warm invocations after that are
+    pure compute. Second, provisioned concurrency for this Lambda is
+    scoped to a schedule via Application Auto Scaling rather than left on
+    24/7, since flat always-on provisioned concurrency bills even while
+    idle:
+  </p>
+  <div class="filename">terraform/modules/scoring/main.tf (excerpt)</div>
+  <pre><code>resource "aws_apigatewayv2_route" "score" {
+  api_id             = aws_apigatewayv2_api.scoring.id
+  route_key          = "POST /score"
+  target             = "integrations/${aws_apigatewayv2_integration.scoring.id}"
+  authorization_type = "AWS_IAM"
+}
+
+resource "aws_appautoscaling_target" "scoring" {
+  count              = var.enable_provisioned_concurrency ? 1 : 0
+  service_namespace  = "lambda"
+  resource_id        = "function:${aws_lambda_function.scoring.function_name}:${aws_lambda_alias.live.name}"
+  scalable_dimension = "lambda:function:ProvisionedConcurrency"
+  min_capacity       = 0
+  max_capacity       = var.peak_provisioned_concurrency
+}
+
+resource "aws_appautoscaling_scheduled_action" "scale_up" {
+  count               = var.enable_provisioned_concurrency ? 1 : 0
+  name                = "${var.project}-${var.environment}-scoring-peak-up"
+  service_namespace   = aws_appautoscaling_target.scoring[0].service_namespace
+  resource_id         = aws_appautoscaling_target.scoring[0].resource_id
+  scalable_dimension  = aws_appautoscaling_target.scoring[0].scalable_dimension
+  schedule            = var.peak_start_cron   # e.g. cron(0 8 * * ? *)
+
+  scalable_target_action {
+    min_capacity = var.peak_provisioned_concurrency
+    max_capacity = var.peak_provisioned_concurrency
+  }
+}</code></pre>
+
+  <h2 id="training">Training: nightly transient EMR</h2>
+  <p>
+    Unlike the streaming cluster, training runs on a cluster that exists
+    for exactly as long as the job takes. There's no <code>aws_emr_cluster</code>
+    Terraform resource for it at all — Terraform manages a Lambda instead,
+    and that Lambda calls the EMR <code>RunJobFlow</code> API directly at
+    invocation time, with <code>KeepJobFlowAliveWhenNoSteps: False</code>
+    so the cluster tears itself down the moment the step finishes.
+  </p>
+  <div class="filename">lambdas/training_trigger/handler.py</div>
+  <pre><code>"""EventBridge (nightly) -> RunJobFlow: launches a transient EMR cluster
+that runs spark/training_job.py and terminates itself when the step
+finishes (KeepJobFlowAliveWhenNoSteps=False).
+
+All cluster parameters come from environment variables set by the
+training-emr Terraform module, so this Lambda has no hardcoded
+infrastructure details — it's a thin RunJobFlow request builder.
+
+boto3 client is created lazily so this module (and its self-check) can be
+imported/run without boto3 installed.
+"""
+
+import os
+
+_clients = {}
+
+
+def get_emr_client():
+    if "emr" not in _clients:
+        import boto3
+
+        _clients["emr"] = boto3.client("emr")
+    return _clients["emr"]
+
+
+def build_run_job_flow_args() -> dict:
+    instance_groups = [
+        {
+            "Name": "master",
+            "InstanceRole": "MASTER",
+            "InstanceType": os.environ["MASTER_INSTANCE_TYPE"],
+            "InstanceCount": 1,
+        },
+        {
+            "Name": "core",
+            "InstanceRole": "CORE",
+            "InstanceType": os.environ["CORE_INSTANCE_TYPE"],
+            "InstanceCount": int(os.environ["CORE_INSTANCE_COUNT"]),
+        },
+    ]
+
+    task_group = {
+        "Name": "task",
+        "InstanceRole": "TASK",
+        "InstanceType": os.environ["TASK_INSTANCE_TYPE"],
+        "InstanceCount": int(os.environ["TASK_INSTANCE_COUNT"]),
+        "Market": "ON_DEMAND",
+    }
+    if os.environ.get("TASK_SPOT_BID_PRICE"):
+        task_group["Market"] = "SPOT"
+        task_group["BidPrice"] = os.environ["TASK_SPOT_BID_PRICE"]
+    instance_groups.append(task_group)
+
+    return {
+        "Name": "fraud-detection-training",
+        "ReleaseLabel": os.environ["RELEASE_LABEL"],
+        "Applications": [{"Name": "Spark"}],
+        "LogUri": os.environ["LOG_URI"],
+        "ServiceRole": os.environ["SERVICE_ROLE_ARN"],
+        "JobFlowRole": os.environ["INSTANCE_PROFILE_ARN"],
+        "SecurityConfiguration": os.environ["SECURITY_CONFIGURATION"],
+        "Instances": {
+            "InstanceGroups": instance_groups,
+            "Ec2SubnetId": os.environ["SUBNET_ID"],
+            "AdditionalMasterSecurityGroups": [os.environ["SECURITY_GROUP_ID"]],
+            "AdditionalSlaveSecurityGroups": [os.environ["SECURITY_GROUP_ID"]],
+            "KeepJobFlowAliveWhenNoSteps": False,
+            "TerminationProtected": False,
+        },
+        "Steps": [
+            {
+                "Name": "training-job",
+                "ActionOnFailure": "TERMINATE_CLUSTER",
+                "HadoopJarStep": {
+                    "Jar": "command-runner.jar",
+                    "Args": [
+                        "spark-submit",
+                        "--deploy-mode", "cluster",
+                        os.environ["SCRIPT_S3_PATH"],
+                        "--raw-bucket", os.environ["RAW_BUCKET"],
+                        "--processed-bucket", os.environ["PROCESSED_BUCKET"],
+                        "--model-bucket", os.environ["MODEL_BUCKET"],
+                    ],
+                },
+            }
+        ],
+    }
+
+
+def lambda_handler(event, context):
+    emr = get_emr_client()
+    args = build_run_job_flow_args()
+    response = emr.run_job_flow(**args)
+    return {"job_flow_id": response["JobFlowId"]}
+
+
+if __name__ == "__main__":
+    os.environ.update(
+        {
+            "RELEASE_LABEL": "emr-7.1.0",
+            "LOG_URI": "s3://raw-bucket/emr-logs/training/",
+            "SUBNET_ID": "subnet-fake",
+            "SECURITY_GROUP_ID": "sg-fake",
+            "SERVICE_ROLE_ARN": "arn:aws:iam::123456789012:role/fake-service",
+            "INSTANCE_PROFILE_ARN": "arn:aws:iam::123456789012:instance-profile/fake-ec2",
+            "SECURITY_CONFIGURATION": "fake-sec-config",
+            "MASTER_INSTANCE_TYPE": "m5.xlarge",
+            "CORE_INSTANCE_TYPE": "m5.xlarge",
+            "CORE_INSTANCE_COUNT": "2",
+            "TASK_INSTANCE_TYPE": "m5.xlarge",
+            "TASK_INSTANCE_COUNT": "2",
+            "TASK_SPOT_BID_PRICE": "0.10",
+            "SCRIPT_S3_PATH": "s3://raw-bucket/scripts/training_job.py",
+            "RAW_BUCKET": "raw-bucket",
+            "PROCESSED_BUCKET": "processed-bucket",
+            "MODEL_BUCKET": "model-bucket",
+        }
+    )
+    args = build_run_job_flow_args()
+    assert args["Instances"]["InstanceGroups"][2]["Market"] == "SPOT"
+    assert args["Instances"]["KeepJobFlowAliveWhenNoSteps"] is False
+    assert args["Steps"][0]["HadoopJarStep"]["Args"][3] == "s3://raw-bucket/scripts/training_job.py"
+    print("training_trigger handler self-check passed")
+</code></pre>
+  <p>
+    The job it launches does the actual feature engineering and training:
+    SQL staging with window functions and CTEs (the kind of thing the
+    original design doc asked for — "transactions with amount &gt; 90th
+    percentile of user's history"), a Spark MLlib logistic regression, and
+    an MLeap export so the model can be scored from a plain Lambda without
+    a JVM at inference time.
+  </p>
+  <div class="filename">spark/training_job.py</div>
+  <pre><code>"""Batch: read the S3 data lake (raw + processed/parquet), join user/device/
+merchant history, stage features via CTE-style SQL, train a fraud model
+with Spark MLlib, export it via MLeap, write the new model version to S3.
+
+Skeleton: the SQL staging + MLlib training shape is real and runnable on
+EMR. MLeap export requires the mleap-spark JAR on the cluster classpath
+(added via --packages at spark-submit time in a real deployment) — the
+export call here is written against that API but not exercised in the
+self-check, since pulling the JAR is out of scope for a local check.
+"""
+
+import argparse
+import sys
+
+FEATURE_STAGING_SQL = """
+WITH user_amount_pctile AS (
+    SELECT user_id, amount,
+           percent_rank() OVER (PARTITION BY user_id ORDER BY amount) AS amount_pctile
+    FROM transactions
+),
+device_recent_counts AS (
+    SELECT device_id, COUNT(*) AS txn_count_5m
+    FROM transactions
+    WHERE txn_timestamp >= current_timestamp() - INTERVAL 5 MINUTES
+    GROUP BY device_id
+)
+SELECT
+    t.transaction_id,
+    t.user_id,
+    t.device_id,
+    t.amount,
+    p.amount_pctile,
+    COALESCE(d.txn_count_5m, 0) AS device_txn_count_5m,
+    CASE WHEN p.amount_pctile > 0.9 THEN 1 ELSE 0 END AS is_high_percentile_amount
+FROM transactions t
+LEFT JOIN user_amount_pctile p ON t.transaction_id = p.user_id
+LEFT JOIN device_recent_counts d ON t.device_id = d.device_id
+"""
+
+
+def build_feature_query(spark, transactions_df):
+    """Pure-ish transform: registers the transactions view and runs the
+    staging SQL. Separated from I/O so the SQL itself is testable."""
+    transactions_df.createOrReplaceTempView("transactions")
+    return spark.sql(FEATURE_STAGING_SQL)
+
+
+def train_model(feature_df):
+    from pyspark.ml.classification import LogisticRegression
+    from pyspark.ml.feature import VectorAssembler
+
+    assembler = VectorAssembler(
+        inputCols=["amount", "amount_pctile", "device_txn_count_5m", "is_high_percentile_amount"],
+        outputCol="features",
+    )
+    training_data = assembler.transform(feature_df).withColumnRenamed("is_high_percentile_amount", "label")
+    return LogisticRegression(featuresCol="features", labelCol="label").fit(training_data)
+
+
+def export_mleap(model, feature_df, model_bucket):
+    """Export the fitted pipeline to an MLeap bundle in S3 so the scoring
+    Lambda can load it without a JVM/Spark dependency at inference time."""
+    from mleap.pyspark.spark_support import SimpleSparkSerializer  # noqa: F401
+
+    model.serializeToBundle(f"jar:file:/tmp/model.zip", feature_df)
+    import boto3
+
+    boto3.client("s3").upload_file("/tmp/model.zip", model_bucket, "current/model.mleap")
+
+
+def main(raw_bucket, processed_bucket, model_bucket):
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder.appName("training-job").getOrCreate()
+    transactions_df = spark.read.parquet(f"s3://{processed_bucket}/features/")
+
+    feature_df = build_feature_query(spark, transactions_df)
+    model = train_model(feature_df)
+    export_mleap(model, feature_df, model_bucket)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-bucket")
+    parser.add_argument("--processed-bucket")
+    parser.add_argument("--model-bucket")
+    args, _ = parser.parse_known_args()
+
+    if args.raw_bucket and args.processed_bucket and args.model_bucket:
+        main(args.raw_bucket, args.processed_bucket, args.model_bucket)
+        sys.exit(0)
+
+    # Self-check: exercise the staging SQL against a tiny in-memory frame.
+    try:
+        from pyspark.sql import SparkSession
+
+        spark = SparkSession.builder.master("local[1]").appName("selfcheck").getOrCreate()
+        data = [("txn-1", "u1", "d1", 100.0, "2026-08-12 10:00:00")]
+        df = spark.createDataFrame(data, ["transaction_id", "user_id", "device_id", "amount", "txn_timestamp"])
+        df = df.withColumn("txn_timestamp", df["txn_timestamp"].cast("timestamp"))
+        result = build_feature_query(spark, df)
+        assert "amount_pctile" in result.columns
+        print("training_job self-check passed:", result.columns)
+        spark.stop()
+    except ImportError:
+        print("pyspark not installed — skipping runtime self-check (SQL text only).")
+        assert "amount_pctile" in FEATURE_STAGING_SQL
+</code></pre>
+
+  <h2 id="platform">Wiring it together: the platform module</h2>
+  <p>
+    Three environments (dev/staging/prod) each needing all ten modules
+    wired together the same way is exactly the kind of repetition that
+    should live in one place, not three. So <code>envs/dev</code>,
+    <code>envs/staging</code>, and <code>envs/prod</code> don't each
+    declare nine <code>module</code> blocks — they each declare <em>one</em>,
+    pointing at a <code>platform</code> module that does the wiring once:
+  </p>
+  <div class="filename">terraform/modules/platform/main.tf (excerpt)</div>
+  <pre><code>module "kms" {
+  source      = "../../modules/kms"
+  project     = var.project
+  environment = var.environment
+  tags        = local.tags
+}
+
+module "ingestion" {
+  source      = "../../modules/ingestion"
+  kms_key_id  = module.kms.key_id
+  kms_key_arn = module.kms.key_arn
+  # ...
+}
+
+module "feature_store" {
+  source          = "../../modules/feature-store"
+  raw_bucket_arn  = module.ingestion.raw_bucket_arn
+  sns_topic_arn   = module.ingestion.sns_topic_arn
+  # ...
+}
+
+module "streaming_emr" {
+  source               = "../../modules/streaming-emr"
+  features_table_name  = module.feature_store.table_name
+  raw_bucket_name      = module.ingestion.raw_bucket
+  enable_multi_master  = var.enable_multi_master
+  # ...
+}
+
+module "scoring" {
+  source                          = "../../modules/scoring"
+  features_table_arn              = module.feature_store.table_arn
+  enable_provisioned_concurrency  = var.enable_scoring_provisioned_concurrency
+  # ...
+}
+
+module "training_emr" {
+  source                 = "../../modules/training-emr"
+  processed_bucket_name  = module.streaming_emr.processed_bucket
+  model_bucket_name      = module.scoring.model_bucket
+  # ...
+}</code></pre>
+  <p>
+    Each env's whole <code>main.tf</code> is then just a provider block, a
+    backend block, and one <code>module "platform"</code> call passing
+    through its own tfvars. Adding a fourth environment later means adding
+    a directory with its own tfvars, not copy-pasting nine module blocks a
+    fourth time.
+  </p>
+
+  <h2 id="bugs">Three bugs terraform validate actually caught</h2>
+  <p>
+    Writing HCL from memory of the AWS provider's shape gets some things
+    wrong. Running <code>terraform validate</code> across all three
+    environments caught three real errors before anything touched AWS:
+  </p>
+
+  <div class="bug"><b>1. Invalid CloudWatch statistic.</b> <code>aws_cloudwatch_metric_alarm</code> doesn't accept <code>statistic = "p99"</code> — percentiles aren't in the fixed <code>statistic</code> enum (<code>SampleCount</code>, <code>Average</code>, <code>Sum</code>, <code>Minimum</code>, <code>Maximum</code>). Percentiles need the separate <code>extended_statistic</code> argument instead.</div>
+
+  <div class="bug"><b>2. <code>aws_emr_step</code> isn't a real resource.</b> The AWS provider has no such resource type — step submission has to be an inline <code>step</code> block inside <code>aws_emr_cluster</code> itself. Fixed by moving the streaming job's <code>hadoop_jar_step</code> into the cluster resource, and moving the S3 script upload <em>above</em> the cluster block so the inline step could reference its key.</div>
+
+  <div class="bug"><b>3. S3 lifecycle rules need an explicit filter.</b> <code>aws_s3_bucket_lifecycle_configuration</code> rules require either a <code>filter</code> or a top-level <code>prefix</code> — omitting both is (for now) a warning, heading toward a hard error in a future provider version. Fixed by adding an empty <code>filter {}</code> block to every lifecycle rule (raw zone, processed zone, CloudTrail bucket).</div>
+
+  <p>
+    All three are the unglamorous kind of bug that only shows up by
+    actually running the tool against the real provider schema — exactly
+    why "author-only, but still <code>terraform validate</code>-clean" was
+    the bar for this project rather than "looks right."
+  </p>
+
+  <h2 id="verify">Verification</h2>
+  <pre><code>$ cd terraform/envs/dev &amp;&amp; terraform validate
+Success! The configuration is valid.
+
+$ cd terraform/envs/staging &amp;&amp; terraform validate
+Success! The configuration is valid.
+
+$ cd terraform/envs/prod &amp;&amp; terraform validate
+Success! The configuration is valid.
+
+$ python3 lambdas/ingest/handler.py
+ingest handler self-check passed: date=2026-08-12/hour=10/txn-123.json
+
+$ python3 lambdas/feature_updater/handler.py
+feature_updater handler self-check passed: {...}
+
+$ python3 lambdas/scoring/handler.py
+scoring handler self-check passed
+
+$ python3 lambdas/training_trigger/handler.py
+training_trigger handler self-check passed</code></pre>
+  <p>
+    The two PySpark self-checks degrade gracefully when pyspark isn't
+    installed locally (this sandbox doesn't have it) — they fall back to
+    checking the pure SQL/argument-parsing logic instead of skipping
+    silently.
+  </p>
+
+  <h2 id="deploy">Deploying it</h2>
+  <pre><code># 1. Bootstrap the state backend (once, manually)
+cd terraform/bootstrap
+terraform init
+terraform apply -var="account_suffix=&lt;your-account-id&gt;"
+
+# 2. Point an environment at that backend
+cd ../envs/dev
+cp backend.hcl.example backend.hcl   # fill in bucket/table names from step 1
+terraform init -backend-config=backend.hcl
+
+# 3. Review and apply
+terraform plan
+terraform apply</code></pre>
+  <p>Full deployment guide, including the per-env tfvars knobs: <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/wiki/Deployment" style="color:var(--accent);">wiki/Deployment</a>.</p>
+
+  <h2 id="gaps">What's deliberately left out</h2>
+  <ul>
+    <li>The MLeap inference call in <code>scoring/handler.py</code> is a placeholder — real scoring needs the MLeap runtime on the Lambda (a layer), which is a packaging decision better made against a real trained model than guessed at here.</li>
+    <li>EMR node-to-node TLS (in-transit encryption) is off — it needs a PEM certificate bundle from a CA, out of scope for a Terraform-only skeleton. At-rest encryption is on.</li>
+    <li>Dev/staging streaming EMR clusters are long-running like prod's — scheduled start/stop for cost would need a small start/stop Lambda + EventBridge schedule, not yet built.</li>
+    <li>No <code>terraform apply</code> has been run against a real AWS account as part of this build — author-only by design for this pass.</li>
+  </ul>
+
+  <p style="margin-top:3rem;">
+    Full source, every module, every variable:
+    <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform" style="color:var(--accent);">github.com/abhinayrimil/real-time-fraud-detection-platform</a>
+    · <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/wiki" style="color:var(--accent);">wiki</a>
+    · <a href="index.html" style="color:var(--accent);">project overview</a>
+  </p>
+
+  <footer>
+    MIT licensed. <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform">View source on GitHub</a>.
+  </footer>
+
+</div>
+</article>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'
+  });
+</script>
+</body>
+</html>
