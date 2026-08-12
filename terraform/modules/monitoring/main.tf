@@ -14,6 +14,8 @@ resource "aws_sns_topic_subscription" "ops_email" {
 }
 
 # --- SQS: oldest-message-age alarm (backlog / consumer falling behind) ---
+# FINSEC-FRAUD-RT-01 SLA matrix: warning >5s, critical >15s — alarms here
+# fire at the critical threshold (single-tier, same ops topic either way).
 
 resource "aws_cloudwatch_metric_alarm" "sqs_age" {
   alarm_name          = "${var.project}-${var.environment}-ingest-queue-age"
@@ -23,8 +25,8 @@ resource "aws_cloudwatch_metric_alarm" "sqs_age" {
   namespace           = "AWS/SQS"
   period              = 60
   statistic           = "Maximum"
-  threshold           = 60
-  alarm_description   = "Ingest queue backlog growing — consumer (ingest Lambda) falling behind."
+  threshold           = 15
+  alarm_description   = "Ingest queue backlog growing — consumer (ingest Lambda) falling behind. Critical SLA threshold (warning tier is 5s)."
   alarm_actions       = [aws_sns_topic.ops.arn]
   ok_actions          = [aws_sns_topic.ops.arn]
 
@@ -67,12 +69,36 @@ resource "aws_cloudwatch_metric_alarm" "lambda_duration" {
   namespace           = "AWS/Lambda"
   period              = 60
   extended_statistic  = "p99"
-  threshold           = 900 # sub-second SLA path (scoring) uses a tighter alarm below; this is the general ceiling
+  threshold           = 900 # generic ceiling for the async Lambdas — scoring's tighter SLA alarm is separate, below
   alarm_description   = "${each.key} Lambda p99 duration is elevated."
   alarm_actions       = [aws_sns_topic.ops.arn]
 
   dimensions = {
     FunctionName = each.key
+  }
+
+  tags = var.tags
+}
+
+# Scoring Lambda's own P99 SLA alarm — FINSEC-FRAUD-RT-01: warning >70ms,
+# critical >120ms (target end-to-end path is <100ms). Separate from the
+# generic lambda_duration alarm above because scoring is the one function
+# on the synchronous, sub-100ms-budget critical path; the async Lambdas
+# (ingest, feature-updater, training-trigger) don't share that SLA.
+resource "aws_cloudwatch_metric_alarm" "scoring_p99_sla" {
+  alarm_name          = "${var.project}-${var.environment}-scoring-p99-sla"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 3
+  metric_name         = "Duration"
+  namespace           = "AWS/Lambda"
+  period              = 60
+  extended_statistic  = "p99"
+  threshold           = 120
+  alarm_description   = "Scoring Lambda p99 exceeds the 120ms critical SLA threshold (warning tier is 70ms)."
+  alarm_actions       = [aws_sns_topic.ops.arn]
+
+  dimensions = {
+    FunctionName = var.scoring_function_name
   }
 
   tags = var.tags
@@ -142,8 +168,32 @@ resource "aws_cloudwatch_metric_alarm" "batch_duration_sla" {
   period              = 60
   statistic           = "Average"
   threshold           = var.batch_duration_sla_ms
-  alarm_description   = "Streaming batch duration exceeds the sub-second fraud-decision SLA."
+  alarm_description   = "Streaming processingDelay exceeds the critical SLA threshold (warning tier is 1500ms)."
   alarm_actions       = [aws_sns_topic.ops.arn]
+
+  tags = var.tags
+}
+
+# --- DynamoDB: throttled requests on the feature store ---
+# FINSEC-FRAUD-RT-01: warning >5/min, critical >50/min. Throttling here
+# means scoring reads are getting rejected — directly threatens the
+# sub-100ms decision SLA, not just a background-job concern.
+
+resource "aws_cloudwatch_metric_alarm" "dynamodb_throttled" {
+  alarm_name          = "${var.project}-${var.environment}-features-throttled-requests"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "ThrottledRequests"
+  namespace           = "AWS/DynamoDB"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 5
+  alarm_description   = "FraudFeatureStore is throttling requests — warning tier (5/min); critical tier is 50/min."
+  alarm_actions       = [aws_sns_topic.ops.arn]
+
+  dimensions = {
+    TableName = var.features_table_name
+  }
 
   tags = var.tags
 }

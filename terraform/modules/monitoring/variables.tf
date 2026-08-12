@@ -30,9 +30,19 @@ variable "streaming_emr_log_group" {
 }
 
 variable "batch_duration_sla_ms" {
-  description = "Alarm if a streaming batch takes longer than this (doc's sub-second SLA)."
+  description = "Critical threshold for Spark processingDelay per FINSEC-FRAUD-RT-01 (warning tier is 1500ms)."
   type        = number
-  default     = 1000
+  default     = 3000
+}
+
+variable "scoring_function_name" {
+  description = "Scoring Lambda function name — gets its own tighter P99 SLA alarm, separate from the generic Lambda duration alarm."
+  type        = string
+}
+
+variable "features_table_name" {
+  description = "DynamoDB feature store table name — for the ThrottledRequests alarm."
+  type        = string
 }
 
 variable "alert_email" {

@@ -50,13 +50,11 @@ resource "aws_s3_bucket_policy" "model_tls_only" {
   })
 }
 
-# --- Scoring Lambda ---
-
-data "archive_file" "scoring" {
-  type        = "zip"
-  source_dir  = "${path.module}/../../../lambdas/scoring"
-  output_path = "${path.module}/../../../.build/scoring.zip"
-}
+# --- Scoring Lambda: container image (xgboost/numpy need pre-compiled
+# native extensions that don't fit a zip-deployed layer at this size) ---
+# Image build/push is a deploy-time/CI step, not run by Terraform — see
+# lambdas/scoring/Dockerfile and the README. image_tag is a tfvar so CI
+# can publish a new image independently of terraform apply.
 
 resource "aws_cloudwatch_log_group" "scoring" {
   name              = "/aws/lambda/${var.project}-${var.environment}-scoring"
@@ -95,7 +93,7 @@ resource "aws_iam_role_policy" "scoring" {
       {
         Sid      = "ReadFeatures"
         Effect   = "Allow"
-        Action   = ["dynamodb:GetItem"]
+        Action   = ["dynamodb:GetItem", "dynamodb:BatchGetItem"]
         Resource = var.features_table_arn
       },
       {
@@ -115,21 +113,21 @@ resource "aws_iam_role_policy" "scoring" {
 }
 
 resource "aws_lambda_function" "scoring" {
-  function_name    = "${var.project}-${var.environment}-scoring"
-  role             = aws_iam_role.scoring.arn
-  handler          = "handler.lambda_handler"
-  runtime          = "python3.12"
-  timeout          = 5
-  memory_size      = 512
-  filename         = data.archive_file.scoring.output_path
-  source_code_hash = data.archive_file.scoring.output_base64sha256
-  publish          = true
+  function_name = "${var.project}-${var.environment}-scoring"
+  role          = aws_iam_role.scoring.arn
+  package_type  = "Image"
+  image_uri     = "${var.ecr_repository_url}:${var.image_tag}"
+  timeout       = 5
+  # 2048MB gives ~1.2 vCPU for parallelized DynamoDB batch-gets + XGBoost
+  # inference within the sub-100ms budget.
+  memory_size = 2048
+  publish     = true
 
   environment {
     variables = {
       FEATURES_TABLE = var.features_table_name
       MODEL_BUCKET   = aws_s3_bucket.model.bucket
-      MODEL_KEY      = "current/model.mleap"
+      MODEL_KEY      = "v2/xgb_fraud_model.bin"
     }
   }
 

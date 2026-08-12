@@ -64,3 +64,14 @@ variable "tags" {
   type    = map(string)
   default = {}
 }
+
+variable "ecr_repository_url" {
+  description = "ECR repository URL for the scoring container image (from the ecr module)."
+  type        = string
+}
+
+variable "image_tag" {
+  description = "Image tag to deploy — bumped by CI on each image push, independent of terraform apply."
+  type        = string
+  default     = "latest"
+}

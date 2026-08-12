@@ -92,3 +92,13 @@ variable "tags" {
   type    = map(string)
   default = { ManagedBy = "terraform" }
 }
+
+variable "scoring_image_tag" {
+  type    = string
+  default = "latest"
+}
+
+variable "feature_store_billing_mode" {
+  type    = string
+  default = "PAY_PER_REQUEST"
+}

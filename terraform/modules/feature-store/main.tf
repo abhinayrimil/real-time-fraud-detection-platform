@@ -1,28 +1,33 @@
 data "aws_caller_identity" "current" {}
 
 # --- DynamoDB feature store ---
-# On-demand billing: matches spiky, transaction-driven load without
-# guessing capacity. Revisit provisioned + autoscaling once real prod TPS
-# numbers exist.
+# PK = ENTITY#{entity_type}#{entity_id} (e.g. ENTITY#USER#usr_99812),
+# SK = feature-set name (e.g. AGG_REALTIME_V1) — per FINSEC-FRAUD-RT-01.
+# billing_mode defaults on-demand (matches spiky, transaction-driven load
+# without guessing capacity); flip to PROVISIONED for prod once real TPS
+# numbers exist, which enables the autoscaling target/policy below.
 
 resource "aws_dynamodb_table" "features" {
-  name         = "${var.project}-${var.environment}-features"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "entity_id"
-  range_key    = "window"
+  name         = "${var.project}-${var.environment}-FraudFeatureStore"
+  billing_mode = var.billing_mode
+  hash_key     = "PK"
+  range_key    = "SK"
+
+  read_capacity  = var.billing_mode == "PROVISIONED" ? var.provisioned_read_capacity : null
+  write_capacity = var.billing_mode == "PROVISIONED" ? var.provisioned_write_capacity : null
 
   attribute {
-    name = "entity_id"
+    name = "PK"
     type = "S"
   }
 
   attribute {
-    name = "window"
+    name = "SK"
     type = "S"
   }
 
   ttl {
-    attribute_name = "expires_at"
+    attribute_name = "ttl"
     enabled        = true
   }
 
@@ -36,6 +41,58 @@ resource "aws_dynamodb_table" "features" {
   }
 
   tags = var.tags
+}
+
+# Provisioned + autoscaling override for predictable high-volume spikes —
+# only created when billing_mode = "PROVISIONED".
+resource "aws_appautoscaling_target" "read" {
+  count              = var.billing_mode == "PROVISIONED" ? 1 : 0
+  service_namespace  = "dynamodb"
+  resource_id        = "table/${aws_dynamodb_table.features.name}"
+  scalable_dimension = "dynamodb:table:ReadCapacityUnits"
+  min_capacity       = var.provisioned_read_capacity
+  max_capacity       = var.autoscaling_max_capacity
+}
+
+resource "aws_appautoscaling_policy" "read" {
+  count              = var.billing_mode == "PROVISIONED" ? 1 : 0
+  name               = "${var.project}-${var.environment}-features-read-scaling"
+  service_namespace  = aws_appautoscaling_target.read[0].service_namespace
+  resource_id        = aws_appautoscaling_target.read[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.read[0].scalable_dimension
+  policy_type        = "TargetTrackingScaling"
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "DynamoDBReadCapacityUtilization"
+    }
+    target_value = 70.0
+  }
+}
+
+resource "aws_appautoscaling_target" "write" {
+  count              = var.billing_mode == "PROVISIONED" ? 1 : 0
+  service_namespace  = "dynamodb"
+  resource_id        = "table/${aws_dynamodb_table.features.name}"
+  scalable_dimension = "dynamodb:table:WriteCapacityUnits"
+  min_capacity       = var.provisioned_write_capacity
+  max_capacity       = var.autoscaling_max_capacity
+}
+
+resource "aws_appautoscaling_policy" "write" {
+  count              = var.billing_mode == "PROVISIONED" ? 1 : 0
+  name               = "${var.project}-${var.environment}-features-write-scaling"
+  service_namespace  = aws_appautoscaling_target.write[0].service_namespace
+  resource_id        = aws_appautoscaling_target.write[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.write[0].scalable_dimension
+  policy_type        = "TargetTrackingScaling"
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "DynamoDBWriteCapacityUtilization"
+    }
+    target_value = 70.0
+  }
 }
 
 # --- feature-updater Lambda, triggered by ingestion's SNS topic ---

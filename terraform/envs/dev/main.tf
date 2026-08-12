@@ -37,6 +37,8 @@ module "platform" {
   monthly_budget_usd                     = var.monthly_budget_usd
   raw_retention_days                     = var.raw_retention_days
   log_retention_days                     = var.log_retention_days
+  scoring_image_tag                      = var.scoring_image_tag
+  feature_store_billing_mode             = var.feature_store_billing_mode
   tags                                   = var.tags
 }
 

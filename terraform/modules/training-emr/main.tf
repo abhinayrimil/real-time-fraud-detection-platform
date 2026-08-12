@@ -118,6 +118,27 @@ resource "aws_s3_object" "training_script" {
   etag   = filemd5("${path.module}/../../../spark/training_job.py")
 }
 
+resource "aws_s3_object" "salting_script" {
+  bucket = var.raw_bucket_name
+  key    = "scripts/salting.py"
+  source = "${path.module}/../../../spark/salting.py"
+  etag   = filemd5("${path.module}/../../../spark/salting.py")
+}
+
+resource "aws_s3_object" "train_model_script" {
+  bucket = var.raw_bucket_name
+  key    = "scripts/train_model.py"
+  source = "${path.module}/../../../spark/train_model.py"
+  etag   = filemd5("${path.module}/../../../spark/train_model.py")
+}
+
+resource "aws_s3_object" "bootstrap_script" {
+  bucket = var.raw_bucket_name
+  key    = "scripts/emr_bootstrap.sh"
+  source = "${path.module}/../../../config/emr_bootstrap.sh"
+  etag   = filemd5("${path.module}/../../../config/emr_bootstrap.sh")
+}
+
 # --- Trigger Lambda: EventBridge (nightly) -> RunJobFlow (transient cluster) ---
 
 data "archive_file" "trigger" {
@@ -202,6 +223,9 @@ resource "aws_lambda_function" "trigger" {
       TASK_INSTANCE_COUNT    = tostring(var.task_instance_count)
       TASK_SPOT_BID_PRICE    = var.task_spot_bid_price
       SCRIPT_S3_PATH         = "s3://${var.raw_bucket_name}/${aws_s3_object.training_script.key}"
+      SALTING_SCRIPT_S3_PATH = "s3://${var.raw_bucket_name}/${aws_s3_object.salting_script.key}"
+      TRAIN_MODEL_S3_PATH    = "s3://${var.raw_bucket_name}/${aws_s3_object.train_model_script.key}"
+      BOOTSTRAP_S3_PATH      = "s3://${var.raw_bucket_name}/${aws_s3_object.bootstrap_script.key}"
       RAW_BUCKET             = var.raw_bucket_name
       PROCESSED_BUCKET       = var.processed_bucket_name
       MODEL_BUCKET           = var.model_bucket_name

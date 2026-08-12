@@ -86,3 +86,15 @@ variable "tags" {
   type    = map(string)
   default = {}
 }
+
+variable "scoring_image_tag" {
+  description = "Scoring Lambda container image tag — bumped by CI on each image push."
+  type        = string
+  default     = "latest"
+}
+
+variable "feature_store_billing_mode" {
+  description = "PAY_PER_REQUEST (default) or PROVISIONED for the FraudFeatureStore table."
+  type        = string
+  default     = "PAY_PER_REQUEST"
+}

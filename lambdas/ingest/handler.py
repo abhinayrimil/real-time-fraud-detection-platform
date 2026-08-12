@@ -1,4 +1,9 @@
-"""SQS batch -> validate -> S3 raw zone (idempotent key) -> publish SNS.
+"""SQS FIFO batch -> validate -> S3 raw zone (Parquet, idempotent key) ->
+publish SNS.
+
+FIFO per FINSEC-FRAUD-RT-01: the producer (payment gateway) sets
+MessageDeduplicationId=$tx_id and MessageGroupId=user_id on send — that's
+a producer-side contract, nothing to configure on the consumer side here.
 
 Idempotency: the S3 key is deterministic from transaction_id, so SQS
 redelivery after a partial failure (S3 written, Lambda died before SNS
@@ -6,8 +11,10 @@ publish) safely overwrites the same object instead of duplicating data.
 A duplicate SNS publish on redelivery is fine as long as the downstream
 feature-updater does an upsert (DynamoDB PutItem is naturally idempotent).
 
-boto3 clients are created lazily so this module (and its self-check) can be
-imported/run without boto3 installed — only real Lambda invocations need it.
+Raw zone is Parquet, not JSON, so the streaming job can read it directly
+with `.format("parquet")`. boto3/pyarrow are imported lazily so this
+module (and its self-check) still runs without them installed — only real
+Lambda invocations need both.
 """
 
 import json
@@ -38,7 +45,27 @@ def validate_transaction(transaction: dict) -> bool:
 def s3_key_for(transaction: dict) -> str:
     ts = datetime.fromisoformat(str(transaction["timestamp"]).replace("Z", "+00:00"))
     ts = ts.astimezone(timezone.utc)
-    return f"date={ts:%Y-%m-%d}/hour={ts:%H}/{transaction['transaction_id']}.json"
+    return f"date={ts:%Y-%m-%d}/hour={ts:%H}/{transaction['transaction_id']}.parquet"
+
+
+def transaction_to_parquet_bytes(transaction: dict) -> bytes:
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.table(
+        {
+            "transaction_id": [transaction["transaction_id"]],
+            "user_id": [transaction["user_id"]],
+            "device_id": [transaction["device_id"]],
+            "amount": [float(transaction["amount"])],
+            "timestamp": [transaction["timestamp"]],
+        }
+    )
+    buf = io.BytesIO()
+    pq.write_table(table, buf)
+    return buf.getvalue()
 
 
 def lambda_handler(event, context):
@@ -56,8 +83,8 @@ def lambda_handler(event, context):
         s3.put_object(
             Bucket=RAW_BUCKET,
             Key=key,
-            Body=json.dumps(transaction).encode("utf-8"),
-            ContentType="application/json",
+            Body=transaction_to_parquet_bytes(transaction),
+            ContentType="application/octet-stream",
         )
 
         sns.publish(
@@ -80,5 +107,19 @@ if __name__ == "__main__":
     assert validate_transaction(fake_txn)
     assert not validate_transaction({**fake_txn, "amount": None})
     key = s3_key_for(fake_txn)
-    assert key == "date=2026-08-12/hour=10/txn-123.json", key
-    print("ingest handler self-check passed:", key)
+    assert key == "date=2026-08-12/hour=10/txn-123.parquet", key
+
+    try:
+        parquet_bytes = transaction_to_parquet_bytes(fake_txn)
+        assert parquet_bytes[:4] == b"PAR1", "not a valid parquet file"
+
+        import io
+
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(io.BytesIO(parquet_bytes))
+        assert table.num_rows == 1
+        assert table.column("transaction_id")[0].as_py() == "txn-123"
+        print("ingest handler self-check passed (parquet round-trip):", key)
+    except ImportError:
+        print("pyarrow not installed — skipping parquet round-trip check (key logic verified above).")

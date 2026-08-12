@@ -15,6 +15,14 @@
     <p><a href="index.html" style="color:var(--accent); text-decoration:none;">&larr; back to overview</a></p>
     <h1>Building a Real-Time Fraud Detection Platform on AWS</h1>
     <p class="byline">An end-to-end walkthrough of the architecture, the Terraform, and every Lambda/PySpark file — including the bugs <code>terraform validate</code> caught along the way.</p>
+    <div class="callout">
+      <b>Updated for FINSEC-FRAUD-RT-01.</b> The walkthrough below is the
+      original v1 build (SQS standard queue, MLeap model, tumbling window).
+      A follow-up section, <a href="#refactor" style="color:var(--accent);">Refactor: FINSEC-FRAUD-RT-01</a>,
+      covers everything that changed since — FIFO SQS, the DynamoDB PK/SK
+      schema, XGBoost in a container image, key salting, and the retuned
+      SLA alarms. The <a href="index.html" style="color:var(--accent);">overview page</a> and repo reflect the current state either way.
+    </div>
   </header>
 
   <div class="toc">
@@ -28,6 +36,7 @@
       <li><a href="#scoring">Scoring: API Gateway + Lambda + MLeap</a></li>
       <li><a href="#training">Training: nightly transient EMR</a></li>
       <li><a href="#platform">Wiring it together: the platform module</a></li>
+      <li><a href="#refactor">Refactor: FINSEC-FRAUD-RT-01</a></li>
       <li><a href="#bugs">Three bugs terraform validate actually caught</a></li>
       <li><a href="#verify">Verification</a></li>
       <li><a href="#deploy">Deploying it</a></li>
@@ -1008,6 +1017,112 @@ module "training_emr" {
     the bar for this project rather than "looks right."
   </p>
 
+  <h2 id="refactor">Refactor: FINSEC-FRAUD-RT-01</h2>
+  <p>
+    A more detailed target spec landed after v1 shipped, with a hard SLA
+    (sub-100ms P99 scoring, 10k+ TPS) and specific technical choices. This
+    was a refactor, not a rewrite — same repo, same module layout, same
+    modules touched above, updated in place. The headline changes:
+  </p>
+  <ul>
+    <li><b>SQS goes FIFO.</b> The producer (payment gateway) supplies <code>MessageDeduplicationId=$tx_id</code> and <code>MessageGroupId=user_id</code>; the queue uses <code>fifo_throughput_limit = "perMessageGroupId"</code> so throughput scales across many groups instead of capping at one queue's serial ordering. Visibility timeout drops to 30s, DLQ max-receive drops to 3 — both spec values, tighter than v1's.</li>
+    <li><b>Raw zone becomes Parquet, not JSON.</b> The streaming job reads <code>.format("parquet")</code> directly, so <code>ingest/handler.py</code> now writes single-row Parquet files via <code>pyarrow</code> instead of <code>json.dumps</code>.</li>
+    <li><b>DynamoDB gets a real key schema.</b> <code>PK = ENTITY#USER#{user_id}</code>, <code>SK = AGG_REALTIME_V1</code> — replaces v1's ad hoc <code>entity_id</code>/<code>window</code> keys. Billing mode is now a toggle (<code>PAY_PER_REQUEST</code> default, <code>PROVISIONED</code> + autoscaling target/policy available for prod).</li>
+    <li><b>The streaming window becomes sliding, not tumbling</b> — 5 minutes wide, sliding every 1 minute, on a 5-second micro-batch trigger — and the EMR cluster gets real sizing (<code>r5.xlarge</code> master, 2x <code>r5.2xlarge</code> core, task autoscaling 2–20 on YARN memory pressure) instead of v1's flat, ungoverned task count.</li>
+    <li><b>Key salting, genuinely new.</b> The nightly batch join against merchant risk data is skewed by a handful of high-volume merchants. <code>spark/salting.py</code> adds a random suffix to the skewed key, explodes the small dimension table across the same salt range, and joins on the salted key instead — spreading the skew across 8 partitions instead of spilling one:</li>
+  </ul>
+  <div class="filename">spark/salting.py (excerpt)</div>
+  <pre><code>def salt_skewed_df(df, skewed_col, salted_col=None):
+    salted_col = salted_col or f"salted_{skewed_col}"
+    return df.withColumn(salted_col, concat(col(skewed_col), lit("_"), floor(rand() * SALT_FACTOR)))
+
+def explode_dimension_df(dim_df, key_col, salted_col=None):
+    salted_col = salted_col or f"salted_{key_col}"
+    return (
+        dim_df.withColumn("salt_array", expr(f"sequence(0, {SALT_FACTOR - 1})"))
+        .withColumn("salt", expr("explode(salt_array)"))
+        .withColumn(salted_col, concat(col(key_col), lit("_"), col("salt")))
+        .drop("salt_array", "salt")
+    )</code></pre>
+
+  <p>
+    <b>Scoring moves off MLeap entirely</b> — the biggest single change.
+    The Lambda switches from a zip deployment to a container image (new
+    <code>terraform/modules/ecr/</code> module + <code>Dockerfile</code>),
+    runs native XGBoost instead of an MLeap bundle, and the handler gets
+    the spec's actual latency-budget discipline: a tightened
+    <code>boto3.Config</code> (5ms connect/read timeouts, single retry
+    attempt — every millisecond counts inside a 100ms budget), a parallel
+    <code>BatchGetItem</code> for user+device features instead of two
+    sequential <code>GetItem</code> calls, and a circuit breaker — any
+    exception returns HTTP 200 with <code>{"decision": "REVIEW"}</code>
+    rather than a 5xx the payment API would have to special-case:
+  </p>
+  <div class="filename">lambdas/scoring/handler.py (excerpt)</div>
+  <pre><code>def get_dynamodb_table():
+    if "table" not in _state:
+        boto_config = Config(
+            retries={"max_attempts": 1, "mode": "standard"},
+            connect_timeout=0.05,
+            read_timeout=0.05,
+        )
+        dynamodb = boto3.resource("dynamodb", config=boto_config)
+        _state["table"] = dynamodb.Table(FEATURES_TABLE)
+    return _state["table"]
+
+def lambda_handler(event, context):
+    try:
+        payload = json.loads(event["body"])
+        features = fetch_features(payload["user_id"], payload.get("device_id"))
+        fraud_probability = score(float(payload["amount"]), features["user"])
+        decision = "DECLINE" if fraud_probability > FRAUD_THRESHOLD else "APPROVE"
+        return {"statusCode": 200, "body": json.dumps({
+            "transaction_id": payload["transaction_id"],
+            "decision": decision,
+            "fraud_score": round(fraud_probability, 4),
+        })}
+    except Exception:
+        return {"statusCode": 200, "body": json.dumps({"decision": "REVIEW", "reason": "SERVICE_DEGRADED"})}</code></pre>
+
+  <p>
+    <b>Monitoring gets tuned to the spec's actual SLA matrix</b> instead of
+    v1's generic thresholds: scoring Lambda P99 now has its own alarm at
+    120ms (separate from the generic Lambda duration alarm the other
+    functions share — they don't carry the same latency SLA), Spark
+    <code>processingDelay</code> moves to 3000ms, and a new DynamoDB
+    <code>ThrottledRequests</code> alarm didn't exist in v1 at all —
+    throttled feature reads on the hot path is exactly the kind of thing
+    that silently blows a latency SLA without ever showing up as an
+    error.
+  </p>
+  <p>
+    <b>A real test suite, also new.</b> v1 shipped with <code>__main__</code>
+    self-checks only. This pass adds <code>tests/unit/</code> (pytest,
+    20 tests covering every Lambda/Spark pure function via
+    <code>importlib</code>-based loading so same-named <code>handler.py</code>
+    files across directories don't collide on import) and
+    <code>tests/performance/locustfile.py</code> (SigV4-signed load test
+    for the IAM-authed scoring endpoint, ready for the spec's 10k-TPS
+    milestone once something's deployed to point it at). The pytest suite
+    caught a real bug during this refactor — <code>train_model.py</code>'s
+    <code>prepare_matrix</code> used plain column selection
+    (<code>df[FEATURE_COLUMNS]</code>), which raises <code>KeyError</code>
+    for a feature column missing from the frame entirely rather than
+    quietly defaulting it to zero. Fixed with <code>df.reindex(columns=...,
+    fill_value=0)</code> instead — the kind of gap that's obvious in
+    hindsight and easy to miss without a test forcing the missing-column
+    case.
+  </p>
+  <p>
+    <b>What stayed deliberately out of scope</b>, same as v1's own
+    boundaries: closed-loop auto-remediation for the alarms (the spec
+    lists actions like "scale out EMR task nodes" — these are documented
+    alarm intent, not wired to actually call the scaling APIs), building
+    and pushing the scoring image, and running the Locust test against a
+    real endpoint — all three need a deployed environment this repo
+    doesn't stand up on its own.
+  </p>
+
   <h2 id="verify">Verification</h2>
   <pre><code>$ cd terraform/envs/dev &amp;&amp; terraform validate
 Success! The configuration is valid.
@@ -1019,21 +1134,25 @@ $ cd terraform/envs/prod &amp;&amp; terraform validate
 Success! The configuration is valid.
 
 $ python3 lambdas/ingest/handler.py
-ingest handler self-check passed: date=2026-08-12/hour=10/txn-123.json
-
-$ python3 lambdas/feature_updater/handler.py
-feature_updater handler self-check passed: {...}
+ingest handler self-check passed (parquet round-trip): date=2026-08-12/hour=10/txn-123.parquet
 
 $ python3 lambdas/scoring/handler.py
-scoring handler self-check passed
+scoring handler self-check passed (xgboost DMatrix/predict plumbing verified)
+circuit breaker self-check passed: {"decision": "REVIEW", "reason": "SERVICE_DEGRADED"}
 
-$ python3 lambdas/training_trigger/handler.py
-training_trigger handler self-check passed</code></pre>
+$ python3 spark/train_model.py
+train_model self-check passed (real xgboost training round-trip)
+
+$ pytest tests/unit/ -v
+20 passed, 1 skipped in 0.52s</code></pre>
   <p>
-    The two PySpark self-checks degrade gracefully when pyspark isn't
-    installed locally (this sandbox doesn't have it) — they fall back to
-    checking the pure SQL/argument-parsing logic instead of skipping
-    silently.
+    The one skip is <code>test_salting.py</code>, which needs pyspark
+    installed (this sandbox doesn't have it — it's a cluster-side
+    dependency, not a dev-machine one) and skips cleanly via
+    <code>pytest.importorskip</code> rather than failing. The XGBoost
+    self-checks needed <code>brew install libomp</code> locally first —
+    xgboost's native library links against OpenMP and won't load without
+    it on macOS.
   </p>
 
   <h2 id="deploy">Deploying it</h2>
@@ -1042,21 +1161,27 @@ cd terraform/bootstrap
 terraform init
 terraform apply -var="account_suffix=&lt;your-account-id&gt;"
 
-# 2. Point an environment at that backend
-cd ../envs/dev
+# 2. Build and push the scoring Lambda's container image
+cd ../../lambdas/scoring
+docker build -t &lt;account-id&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com/fraud-detection-dev-scoring:latest .
+docker push &lt;account-id&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com/fraud-detection-dev-scoring:latest
+
+# 3. Point an environment at that backend
+cd ../../terraform/envs/dev
 cp backend.hcl.example backend.hcl   # fill in bucket/table names from step 1
 terraform init -backend-config=backend.hcl
 
-# 3. Review and apply
+# 4. Review and apply
 terraform plan
 terraform apply</code></pre>
   <p>Full deployment guide, including the per-env tfvars knobs: <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/wiki/Deployment" style="color:var(--accent);">wiki/Deployment</a>.</p>
 
   <h2 id="gaps">What's deliberately left out</h2>
   <ul>
-    <li>The MLeap inference call in <code>scoring/handler.py</code> is a placeholder — real scoring needs the MLeap runtime on the Lambda (a layer), which is a packaging decision better made against a real trained model than guessed at here.</li>
+    <li>Closed-loop auto-remediation for the monitoring alarms (auto-scale EMR on alarm, flip DynamoDB autoscaling target on throttling) — alarm-only in this pass, not wired to actually call the scaling APIs.</li>
     <li>EMR node-to-node TLS (in-transit encryption) is off — it needs a PEM certificate bundle from a CA, out of scope for a Terraform-only skeleton. At-rest encryption is on.</li>
     <li>Dev/staging streaming EMR clusters are long-running like prod's — scheduled start/stop for cost would need a small start/stop Lambda + EventBridge schedule, not yet built.</li>
+    <li>The scoring Lambda's container image isn't actually built/pushed, and the Locust load test isn't run against a real endpoint — both need a deployed environment.</li>
     <li>No <code>terraform apply</code> has been run against a real AWS account as part of this build — author-only by design for this pass.</li>
   </ul>
 

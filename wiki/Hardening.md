@@ -19,6 +19,12 @@ built into the skeleton:
 - CloudTrail on management events plus S3 data events for the raw and
   model buckets.
 - DynamoDB point-in-time recovery enabled on the feature table.
+- FIFO SQS uses producer-supplied `MessageDeduplicationId` (not
+  content-based dedup) and `MessageGroupId=user_id`, so throughput scales
+  across many groups instead of one queue's serial ordering — see
+  [[Architecture]].
+- ECR repository image tags are immutable, with scan-on-push and a
+  KMS-encrypted repository.
 
 ## High availability
 
@@ -31,6 +37,24 @@ built into the skeleton:
   duplicating.
 - DynamoDB and SQS are already inherently multi-AZ within the region — no
   extra configuration needed.
+
+## SLA monitoring
+
+CloudWatch alarms tuned to FINSEC-FRAUD-RT-01's SLA matrix (all fire at
+the critical threshold — single-tier, same ops SNS topic either way):
+
+| Metric | Critical threshold | Notes |
+|---|---|---|
+| Scoring Lambda P99 duration | >120ms | Separate alarm from the generic Lambda duration alarm — scoring is the only function on the sub-100ms critical path |
+| Spark `processingDelay` | >3000ms | Log metric filter on the streaming EMR driver logs |
+| DynamoDB `ThrottledRequests` | >5/min | New in this pass — throttled feature reads threaten the scoring SLA without ever showing up as a Lambda error |
+| SQS `ApproximateAgeOfOldestMessage` | >15s | Retuned down from a flat 60s threshold |
+
+The spec's automated remediation actions (auto-scale EMR task nodes on
+processing delay, flip DynamoDB autoscaling target on throttling, trigger
+provisioned concurrency on P99 breach) are alarm-only in this pass, not
+wired to actually call the scaling APIs — a documented follow-up, not a
+silent gap.
 
 ## Cost
 

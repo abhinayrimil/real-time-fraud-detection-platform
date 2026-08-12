@@ -1,22 +1,32 @@
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
-# --- SQS: main queue + DLQ, both KMS-encrypted ---
+# --- SQS: FIFO main queue + FIFO DLQ, both KMS-encrypted ---
+# FIFO per FINSEC-FRAUD-RT-01: producer (payment gateway) supplies
+# MessageDeduplicationId = $tx_id, so content-based dedup stays off here.
+# MessageGroupId = user_id (set by the producer) keeps per-user ordering
+# while fifo_throughput_limit=perMessageGroupId lets throughput scale
+# across many groups well past the 10k TPS target.
 
 resource "aws_sqs_queue" "dlq" {
-  name              = "${var.project}-${var.environment}-ingest-dlq"
+  name              = "${var.project}-${var.environment}-ingest-dlq.fifo"
+  fifo_queue        = true
   kms_master_key_id = var.kms_key_id
   tags              = var.tags
 }
 
 resource "aws_sqs_queue" "main" {
-  name                       = "${var.project}-${var.environment}-ingest"
-  kms_master_key_id          = var.kms_key_id
-  visibility_timeout_seconds = 60
+  name                        = "${var.project}-${var.environment}-ingest.fifo"
+  fifo_queue                  = true
+  content_based_deduplication = false
+  deduplication_scope         = "messageGroup"
+  fifo_throughput_limit       = "perMessageGroupId"
+  kms_master_key_id           = var.kms_key_id
+  visibility_timeout_seconds  = 30
 
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.dlq.arn
-    maxReceiveCount     = 5
+    maxReceiveCount     = 3
   })
 
   tags = var.tags
@@ -99,7 +109,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "raw" {
 # --- SNS fanout topic ---
 
 resource "aws_sns_topic" "transaction_ingested" {
-  name              = "${var.project}-${var.environment}-transaction-ingested"
+  name              = "${var.project}-${var.environment}-fraud-tx-events-topic"
   kms_master_key_id = var.kms_key_id
   tags              = var.tags
 }

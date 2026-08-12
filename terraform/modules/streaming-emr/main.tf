@@ -88,6 +88,30 @@ resource "aws_iam_role_policy_attachment" "emr_service" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonElasticMapReduceRole"
 }
 
+# Instance-group autoscaling (task 2-20 nodes) needs its own role, trusted
+# by both EMR and Application Auto Scaling.
+resource "aws_iam_role" "emr_autoscaling" {
+  name = "${var.project}-${var.environment}-emr-streaming-autoscaling"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = ["elasticmapreduce.amazonaws.com", "application-autoscaling.amazonaws.com"]
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "emr_autoscaling" {
+  role       = aws_iam_role.emr_autoscaling.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonElasticMapReduceforAutoScalingRole"
+}
+
 # --- IAM: EC2 instance profile role (data plane) ---
 # Deliberately NOT the AWS-managed AmazonElasticMapReduceforEC2Role — that
 # policy grants broad account-wide S3 access. Scoped instead to exactly the
@@ -197,7 +221,16 @@ resource "aws_s3_object" "streaming_script" {
   etag   = filemd5("${path.module}/../../../spark/streaming_feature_job.py")
 }
 
+resource "aws_s3_object" "bootstrap_script" {
+  bucket = var.raw_bucket_name
+  key    = "scripts/emr_bootstrap.sh"
+  source = "${path.module}/../../../config/emr_bootstrap.sh"
+  etag   = filemd5("${path.module}/../../../config/emr_bootstrap.sh")
+}
+
 # --- Long-running, autoscaling EMR cluster ---
+# configurations_json mirrors config/spark_defaults.conf — keep both in
+# sync by hand when either changes (see that file's header comment).
 
 resource "aws_emr_cluster" "streaming" {
   name                              = "${var.project}-${var.environment}-streaming"
@@ -208,6 +241,25 @@ resource "aws_emr_cluster" "streaming" {
   log_uri                           = "s3://${var.raw_bucket_name}/emr-logs/streaming/"
   termination_protection            = true
   keep_job_flow_alive_when_no_steps = true
+  autoscaling_role                  = aws_iam_role.emr_autoscaling.arn
+
+  configurations_json = jsonencode([
+    {
+      Classification = "spark-defaults"
+      Properties = {
+        "spark.sql.shuffle.partitions"         = "200"
+        "spark.sql.adaptive.enabled"           = "true"
+        "spark.sql.adaptive.skewJoin.enabled"  = "true"
+        "spark.streaming.backpressure.enabled" = "true"
+        "spark.executor.extraJavaOptions"      = "-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35"
+      }
+    }
+  ])
+
+  bootstrap_action {
+    name = "install-python-deps"
+    path = "s3://${var.raw_bucket_name}/${aws_s3_object.bootstrap_script.key}"
+  }
 
   ec2_attributes {
     subnet_id                         = var.vpc_subnet_id
@@ -247,11 +299,70 @@ resource "aws_emr_cluster" "streaming" {
 }
 
 # Task (spot) instance group — separate resource so it can scale
-# independently of core without forcing cluster replacement.
+# independently of core without forcing cluster replacement. Autoscaling
+# policy matches FINSEC-FRAUD-RT-01: 2-20 nodes, scale on YARN memory
+# pressure (the standard EMR autoscaling signal for a busy Spark cluster).
 resource "aws_emr_instance_group" "task" {
   cluster_id     = aws_emr_cluster.streaming.id
   name           = "task"
   instance_type  = var.task_instance_type
   instance_count = var.task_instance_count
   bid_price      = var.task_spot_bid_price != "" ? var.task_spot_bid_price : null
+
+  autoscaling_policy = jsonencode({
+    Constraints = {
+      MinCapacity = var.task_min_capacity
+      MaxCapacity = var.task_max_capacity
+    }
+    Rules = [
+      {
+        Name        = "ScaleOutOnLowYARNMemory"
+        Description = "Add nodes when available YARN memory drops below 15%"
+        Action = {
+          SimpleScalingPolicyConfiguration = {
+            AdjustmentType    = "CHANGE_IN_CAPACITY"
+            ScalingAdjustment = 2
+            CoolDown          = 300
+          }
+        }
+        Trigger = {
+          CloudWatchAlarmDefinition = {
+            ComparisonOperator = "LESS_THAN"
+            EvaluationPeriods  = 1
+            MetricName         = "YARNMemoryAvailablePercentage"
+            Namespace          = "AWS/ElasticMapReduce"
+            Period             = 300
+            Threshold          = 15
+            Statistic          = "AVERAGE"
+            Unit               = "PERCENT"
+            Dimensions         = [{ Key = "JobFlowId", Value = aws_emr_cluster.streaming.id }]
+          }
+        }
+      },
+      {
+        Name        = "ScaleInOnHighYARNMemory"
+        Description = "Remove nodes when available YARN memory exceeds 75%"
+        Action = {
+          SimpleScalingPolicyConfiguration = {
+            AdjustmentType    = "CHANGE_IN_CAPACITY"
+            ScalingAdjustment = -2
+            CoolDown          = 300
+          }
+        }
+        Trigger = {
+          CloudWatchAlarmDefinition = {
+            ComparisonOperator = "GREATER_THAN"
+            EvaluationPeriods  = 1
+            MetricName         = "YARNMemoryAvailablePercentage"
+            Namespace          = "AWS/ElasticMapReduce"
+            Period             = 300
+            Threshold          = 75
+            Statistic          = "AVERAGE"
+            Unit               = "PERCENT"
+            Dimensions         = [{ Key = "JobFlowId", Value = aws_emr_cluster.streaming.id }]
+          }
+        }
+      }
+    ]
+  })
 }

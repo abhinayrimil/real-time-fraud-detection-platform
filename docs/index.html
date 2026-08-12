@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Real-Time Fraud Detection Platform</title>
-<meta name="description" content="Terraform skeleton for a sub-second real-time fraud detection pipeline on AWS.">
+<meta name="description" content="Terraform skeleton for a sub-100ms P99, 10k+ TPS real-time fraud detection pipeline on AWS (FINSEC-FRAUD-RT-01).">
 <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -13,7 +13,7 @@
 
   <header class="hero">
     <h1>Real-Time Fraud Detection Platform</h1>
-    <p class="tagline">A Terraform skeleton for sub-second fraud decisions on AWS — SQS/Lambda ingestion, EMR streaming feature engineering, DynamoDB feature store, API Gateway scoring, nightly EMR training.</p>
+    <p class="tagline">Project FINSEC-FRAUD-RT-01 — a Terraform skeleton targeting sub-100ms P99 scoring at 10,000+ TPS: FIFO SQS/Lambda ingestion, EMR streaming feature engineering, DynamoDB feature store, container-image XGBoost scoring behind API Gateway, nightly EMR training with key-salted joins.</p>
     <div class="badges">
       <a class="badge" href="blog.html">Read the build blog</a>
       <a class="badge" href="https://github.com/abhinayrimil/real-time-fraud-detection-platform">GitHub repo</a>
@@ -26,13 +26,13 @@
     <h2>What this is</h2>
     <p>
       A fintech processing millions of transactions per hour needs a fraud/no-fraud
-      decision <em>before</em> a payment is approved — a sub-second budget, not
-      an offline batch job. This repo is the infrastructure for that: real,
-      <code>terraform validate</code>-clean Terraform across 10 modules, plus
-      runnable Python/PySpark stubs for every Lambda and Spark job in the
-      pipeline. It is <strong>infra + stubs</strong>, not a finished product —
-      the request/response contracts, IAM boundaries, and data flow are real;
-      the actual fraud model and feature logic are left for you to fill in.
+      decision <em>before</em> a payment is approved — a sub-100ms P99 budget,
+      not an offline batch job. This repo is the infrastructure for that: real,
+      <code>terraform validate</code>-clean Terraform across 11 modules, plus
+      runnable Python/PySpark stubs (backed by a real pytest suite) for every
+      Lambda and Spark job in the pipeline. It is <strong>infra + stubs</strong>,
+      not a finished product — the request/response contracts, IAM boundaries,
+      and data flow are real; a real trained model is left for you to fill in.
     </p>
     <div class="callout">
       Nothing is deployed by default. This is author-only Terraform — <code>terraform apply</code>
@@ -41,41 +41,55 @@
   </section>
 
   <section>
+    <h2>Latency budget (synchronous path)</h2>
+    <table>
+      <tr><th>Step</th><th>Component</th><th>Target</th><th>SLA</th></tr>
+      <tr><td>1</td><td>API Gateway → Scoring Lambda invocation</td><td>10ms</td><td>25ms</td></tr>
+      <tr><td>2</td><td>Parallel DynamoDB point reads (user + device)</td><td>8ms</td><td>20ms</td></tr>
+      <tr><td>3</td><td>Feature assembly &amp; preprocessing</td><td>2ms</td><td>5ms</td></tr>
+      <tr><td>4</td><td>XGBoost inference</td><td>12ms</td><td>30ms</td></tr>
+      <tr><td>5</td><td>Decision serialization</td><td>3ms</td><td>10ms</td></tr>
+      <tr><td colspan="2"><b>End-to-end</b></td><td><b>35ms</b></td><td><b>&lt;100ms</b></td></tr>
+    </table>
+  </section>
+
+  <section>
     <h2>Architecture</h2>
     <pre class="mermaid">
 flowchart LR
     PayAPI[Payment API]
 
-    subgraph Ingestion
-        SQS[(SQS)]
+    subgraph Ingestion["Ingestion (async)"]
+        SQS[(SQS FIFO)]
         IngestLambda[ingest Lambda]
-        RawS3[(S3 raw zone)]
+        RawS3[(S3 raw zone, Parquet)]
         SNS{{SNS topic}}
     end
 
     subgraph FeatureStore["Feature Store"]
         FeatureLambda[feature-updater Lambda]
-        DDB[(DynamoDB feature store)]
+        DDB[(DynamoDB FraudFeatureStore)]
     end
 
     subgraph Streaming["Streaming - long-running EMR"]
-        SparkStream[Structured Streaming job]
+        SparkStream[Structured Streaming - sliding window, 5s trigger]
         ParquetS3[(S3 parquet)]
     end
 
-    subgraph Scoring
+    subgraph Scoring["Scoring (sync, less than 100ms SLA)"]
         APIGW[API Gateway - IAM auth]
-        ScoringLambda[scoring Lambda]
+        ScoringLambda[scoring Lambda - container image, XGBoost]
         ModelS3[(S3 model bucket)]
     end
 
     subgraph Training["Training - nightly, transient EMR"]
         EventBridge{{EventBridge schedule}}
         TrainLambda[trigger Lambda]
-        TrainingJob[Spark MLlib training job]
+        TrainingJob[Spark: salted joins + SQL staging]
+        TrainModel[train_model.py - pandas + native XGBoost]
     end
 
-    PayAPI -->|transaction| SQS --> IngestLambda
+    PayAPI -->|transaction, FIFO| SQS --> IngestLambda
     IngestLambda --> RawS3
     IngestLambda --> SNS
     SNS --> FeatureLambda --> DDB
@@ -86,12 +100,12 @@ flowchart LR
     PayAPI -->|score request| APIGW --> ScoringLambda
     ScoringLambda --> DDB
     ScoringLambda --> ModelS3
-    ScoringLambda -->|fraud probability| PayAPI
+    ScoringLambda -->|decision + fraud_score| PayAPI
 
     EventBridge --> TrainLambda -->|RunJobFlow| TrainingJob
     ParquetS3 --> TrainingJob
     RawS3 --> TrainingJob
-    TrainingJob --> ModelS3
+    TrainingJob --> TrainModel --> ModelS3
     </pre>
   </section>
 
@@ -99,10 +113,10 @@ flowchart LR
     <h2>How it runs</h2>
     <p>Four flows, three always-on and one nightly:</p>
     <ol class="flow">
-      <li><b>Ingest</b> — every transaction: Payment API → SQS → <code>ingest</code> Lambda validates and writes raw JSON to S3 (date/hour partitioned) → publishes SNS → <code>feature_updater</code> Lambda fetches it and upserts a "latest known" item into DynamoDB.</li>
-      <li><b>Streaming features</b> — always-on EMR cluster runs Structured Streaming over the raw S3 zone, computing 5-minute windowed aggregates (transaction count, avg amount per device) with watermarking, writing richer features into the same DynamoDB table plus S3 Parquet for training.</li>
-      <li><b>Scoring</b> — the actual fraud decision, synchronous: Payment API → API Gateway (IAM-authed) → <code>scoring</code> Lambda reads DynamoDB features, loads the MLeap model bundle from S3 (cached across warm invocations), returns <code>{fraud_probability, decision}</code> before the payment is approved.</li>
-      <li><b>Training</b> — nightly, off the hot path: EventBridge cron → <code>training_trigger</code> Lambda calls <code>RunJobFlow</code> → transient EMR cluster runs SQL feature staging + Spark MLlib training + MLeap export → writes the new model version to S3.</li>
+      <li><b>Ingest</b> — every transaction: Payment API → FIFO SQS (producer-supplied <code>MessageDeduplicationId</code>/<code>MessageGroupId</code>) → <code>ingest</code> Lambda validates and writes raw Parquet to S3 (date/hour partitioned) → publishes SNS → <code>feature_updater</code> Lambda fetches it and upserts a "latest known" item into DynamoDB (<code>PK=ENTITY#USER#id</code>, <code>SK=AGG_REALTIME_V1</code>).</li>
+      <li><b>Streaming features</b> — always-on EMR cluster (task nodes autoscale 2–20, spot) runs Structured Streaming over the raw S3 Parquet zone, computing 5-minute sliding-window aggregates (1-minute slide, 5-second trigger) per user, writing richer features into the same DynamoDB table plus S3 Parquet for training.</li>
+      <li><b>Scoring</b> — the actual fraud decision, synchronous: Payment API → API Gateway (IAM-authed) → container-image <code>scoring</code> Lambda does a parallel <code>BatchGetItem</code> for user+device features, runs XGBoost inference, returns <code>{transaction_id, decision, fraud_score}</code> before the payment is approved. Any failure anywhere degrades to <code>REVIEW</code> (HTTP 200), never a 5xx.</li>
+      <li><b>Training</b> — nightly, off the hot path: EventBridge cron → <code>training_trigger</code> Lambda calls <code>RunJobFlow</code> → transient EMR cluster runs SQL feature staging (with a key-salted join against the skewed merchant dimension) then native XGBoost training via <code>train_model.py</code> — writes the new model version to S3.</li>
     </ol>
   </section>
 
@@ -113,16 +127,17 @@ flowchart LR
       <tr><td><code>bootstrap</code></td><td>S3 state bucket + DynamoDB lock table — applied once, manually</td></tr>
       <tr><td><code>network</code></td><td>VPC, private subnets, EMR security group, VPC endpoints (no NAT gateway)</td></tr>
       <tr><td><code>kms</code></td><td>Shared CMK for every encrypted resource in the stack</td></tr>
-      <tr><td><code>ingestion</code></td><td>SQS + DLQ, ingest Lambda, S3 raw zone, SNS fanout</td></tr>
-      <tr><td><code>streaming-emr</code></td><td>Long-running autoscaling EMR cluster, S3 parquet zone</td></tr>
-      <tr><td><code>feature-store</code></td><td>DynamoDB feature table, feature-updater Lambda</td></tr>
-      <tr><td><code>scoring</code></td><td>API Gateway HTTP API + scoring Lambda + S3 model bucket</td></tr>
-      <tr><td><code>training-emr</code></td><td>EventBridge schedule + transient EMR training cluster</td></tr>
-      <tr><td><code>monitoring</code></td><td>CloudWatch alarms, ops SNS topic, AWS Budgets</td></tr>
+      <tr><td><code>ecr</code></td><td>ECR repo + lifecycle policy for the scoring Lambda's container image</td></tr>
+      <tr><td><code>ingestion</code></td><td>FIFO SQS + DLQ, ingest Lambda, S3 raw zone (Parquet), SNS fanout</td></tr>
+      <tr><td><code>streaming-emr</code></td><td>Long-running autoscaling EMR cluster (2–20 spot task nodes), S3 parquet zone</td></tr>
+      <tr><td><code>feature-store</code></td><td>DynamoDB <code>FraudFeatureStore</code> (PK/SK schema), feature-updater Lambda</td></tr>
+      <tr><td><code>scoring</code></td><td>API Gateway HTTP API + container-image scoring Lambda + S3 model bucket</td></tr>
+      <tr><td><code>training-emr</code></td><td>EventBridge schedule + transient EMR cluster (2 steps: staging, train)</td></tr>
+      <tr><td><code>monitoring</code></td><td>CloudWatch alarms tuned to the SLA matrix, ops SNS topic, AWS Budgets</td></tr>
       <tr><td><code>audit</code></td><td>CloudTrail — management + S3 data events</td></tr>
       <tr><td><code>platform</code></td><td>Composes every module above for one environment</td></tr>
     </table>
-    <p style="color:var(--fg-dim); font-size:0.9rem;">Each of <code>envs/dev</code>, <code>envs/staging</code>, <code>envs/prod</code> instantiates <code>platform</code> once, with environment-specific instance counts, spot pricing, multi-master, and provisioned-concurrency knobs.</p>
+    <p style="color:var(--fg-dim); font-size:0.9rem;">Each of <code>envs/dev</code>, <code>envs/staging</code>, <code>envs/prod</code> instantiates <code>platform</code> once, with environment-specific instance counts, spot pricing, multi-master, billing mode, and provisioned-concurrency knobs.</p>
   </section>
 
   <section>
@@ -131,40 +146,45 @@ flowchart LR
       <div class="card">
         <span class="tag">Security</span>
         <h4>KMS + TLS-only everywhere</h4>
-        <p>Every S3 bucket, SQS queue, SNS topic, and DynamoDB table encrypted under one shared CMK. Bucket policies deny non-TLS requests. No NAT gateway — EMR reaches AWS APIs via VPC endpoints instead, off the public internet.</p>
+        <p>Every S3 bucket, SQS queue, SNS topic, ECR repo, and DynamoDB table encrypted under one shared CMK. Bucket policies deny non-TLS requests. No NAT gateway — EMR reaches AWS APIs via VPC endpoints instead, off the public internet.</p>
       </div>
       <div class="card">
         <span class="tag">Security</span>
         <h4>Scoped IAM, not managed defaults</h4>
-        <p>EMR EC2 instance roles are hand-scoped to the exact buckets/table each cluster touches — not the broad AWS-managed <code>AmazonElasticMapReduceforEC2Role</code>. Scoring API is IAM-authed and throttled.</p>
+        <p>EMR EC2 instance roles are hand-scoped to the exact buckets/table each cluster touches — not the broad AWS-managed <code>AmazonElasticMapReduceforEC2Role</code>. Scoring API is IAM-authed and throttled. FIFO SQS uses producer-supplied dedup IDs, not content-based dedup.</p>
       </div>
       <div class="card">
         <span class="tag">High availability</span>
         <h4>No single point of failure on the hot path</h4>
-        <p>Optional EMR multi-master (3 master nodes, on by default in prod) removes the streaming cluster's SPOF. Ingest Lambda is idempotent — safe under SQS redelivery if it dies between the S3 write and the SNS publish.</p>
+        <p>Optional EMR multi-master (3 master nodes, on by default in prod) removes the streaming cluster's SPOF. Ingest Lambda is idempotent under FIFO redelivery. Scoring Lambda's circuit breaker fails open to manual review, never a 5xx.</p>
       </div>
       <div class="card">
         <span class="tag">Cost</span>
         <h4>Pay for what's actually used</h4>
-        <p>On-demand DynamoDB billing, spot task nodes, S3 lifecycle tiering to IA/Glacier, scheduled (not flat 24/7) provisioned concurrency for the scoring Lambda in prod, explicit CloudWatch log retention, AWS Budgets wired to the ops SNS topic.</p>
+        <p>On-demand DynamoDB by default (provisioned + autoscaling available via a billing-mode toggle), spot EMR task nodes, S3 lifecycle tiering to IA/Glacier, scheduled (not flat 24/7) provisioned concurrency for scoring in prod, explicit CloudWatch log retention, AWS Budgets wired to the ops SNS topic.</p>
       </div>
     </div>
   </section>
 
   <section>
     <h2>Deploying it</h2>
-    <p>Prerequisites: an AWS account, credentials configured, Terraform &gt;= 1.5.</p>
+    <p>Prerequisites: an AWS account, credentials configured, Terraform &gt;= 1.5, and Docker (for the scoring image).</p>
     <pre><code># 1. Bootstrap the state backend (once, manually)
 cd terraform/bootstrap
 terraform init
 terraform apply -var="account_suffix=&lt;your-account-id&gt;"
 
-# 2. Point an environment at that backend
-cd ../envs/dev
+# 2. Build and push the scoring Lambda's container image
+cd ../../lambdas/scoring
+docker build -t &lt;account-id&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com/fraud-detection-dev-scoring:latest .
+docker push &lt;account-id&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com/fraud-detection-dev-scoring:latest
+
+# 3. Point an environment at that backend
+cd ../../terraform/envs/dev
 cp backend.hcl.example backend.hcl   # fill in bucket/table names from step 1
 terraform init -backend-config=backend.hcl
 
-# 3. Review and apply
+# 4. Review and apply
 terraform plan
 terraform apply</code></pre>
     <p style="color:var(--fg-dim); font-size:0.9rem;">Repeat for <code>staging</code> and <code>prod</code> — each has its own <code>backend.hcl</code> and <code>terraform.tfvars</code>. Full details in the <a href="https://github.com/abhinayrimil/real-time-fraud-detection-platform/blob/master/README.md" style="color:var(--accent)">README</a>.</p>
