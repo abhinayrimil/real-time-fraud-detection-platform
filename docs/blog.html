@@ -255,19 +255,23 @@ if __name__ == &quot;__main__&quot;:
   <p>The Terraform side — SQS with a dead-letter queue, and a KMS-encrypted queue so nothing sits in plaintext even in transit through the queue:</p>
   <div class="filename">terraform/modules/ingestion/main.tf (excerpt)</div>
   <pre><code>resource "aws_sqs_queue" "dlq" {
-  name              = "${var.project}-${var.environment}-ingest-dlq"
+  name              = "${var.project}-${var.environment}-ingest-dlq.fifo"
+  fifo_queue        = true
   kms_master_key_id = var.kms_key_id
-  tags              = var.tags
 }
 
 resource "aws_sqs_queue" "main" {
-  name                       = "${var.project}-${var.environment}-ingest"
-  kms_master_key_id          = var.kms_key_id
-  visibility_timeout_seconds = 60
+  name                         = "${var.project}-${var.environment}-ingest.fifo"
+  fifo_queue                   = true
+  content_based_deduplication  = false  # producer supplies MessageDeduplicationId
+  deduplication_scope          = "messageGroup"
+  fifo_throughput_limit        = "perMessageGroupId"
+  kms_master_key_id            = var.kms_key_id
+  visibility_timeout_seconds   = 30
 
   redrive_policy = jsonencode({
     deadLetterTargetArn = aws_sqs_queue.dlq.arn
-    maxReceiveCount      = 5
+    maxReceiveCount     = 3
   })
 }
 
@@ -383,16 +387,19 @@ if __name__ == &quot;__main__&quot;:
   <p>The table itself — on-demand billing (no capacity guessing for spiky transaction traffic) with point-in-time recovery on, since scoring decisions depend on this data being intact:</p>
   <div class="filename">terraform/modules/feature-store/main.tf (excerpt)</div>
   <pre><code>resource "aws_dynamodb_table" "features" {
-  name         = "${var.project}-${var.environment}-features"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "entity_id"
-  range_key    = "window"
+  name         = "${var.project}-${var.environment}-FraudFeatureStore"
+  billing_mode = var.billing_mode        # PAY_PER_REQUEST default, PROVISIONED opt-in
+  hash_key     = "PK"                    # ENTITY#USER#{user_id}
+  range_key    = "SK"                    # AGG_REALTIME_V1
 
-  attribute { name = "entity_id"; type = "S" }
-  attribute { name = "window";    type = "S" }
+  read_capacity  = var.billing_mode == "PROVISIONED" ? var.provisioned_read_capacity : null
+  write_capacity = var.billing_mode == "PROVISIONED" ? var.provisioned_write_capacity : null
+
+  attribute { name = "PK"; type = "S" }
+  attribute { name = "SK"; type = "S" }
 
   ttl {
-    attribute_name = "expires_at"
+    attribute_name = "ttl"
     enabled        = true
   }
 
@@ -404,7 +411,11 @@ if __name__ == &quot;__main__&quot;:
     enabled     = true
     kms_key_arn = var.kms_key_arn
   }
-}</code></pre>
+}
+
+# billing_mode == "PROVISIONED" also creates aws_appautoscaling_target/policy
+# resources (read + write, target-tracking at 70% utilization) — omitted
+# here for length, see the full module.</code></pre>
 
   <h2 id="streaming">Streaming features: long-running EMR + Structured Streaming</h2>
   <p>
@@ -582,20 +593,35 @@ if __name__ == &quot;__main__&quot;:
   <div class="filename">terraform/modules/streaming-emr/main.tf (excerpt)</div>
   <pre><code>resource "aws_emr_cluster" "streaming" {
   name                              = "${var.project}-${var.environment}-streaming"
-  release_label                     = var.release_label
+  release_label                     = var.release_label   # emr-6.15.0 / Spark 3.4
   applications                      = ["Spark"]
   service_role                      = aws_iam_role.emr_service.arn
   security_configuration            = aws_emr_security_configuration.this.name
-  keep_job_flow_alive_when_no_steps = true   # long-running, not per-job
+  keep_job_flow_alive_when_no_steps = true                # long-running, not per-job
+  autoscaling_role                  = aws_iam_role.emr_autoscaling.arn
+
+  configurations_json = jsonencode([{
+    Classification = "spark-defaults"
+    Properties = {
+      "spark.sql.shuffle.partitions"        = "200"
+      "spark.sql.adaptive.enabled"          = "true"
+      "spark.sql.adaptive.skewJoin.enabled" = "true"
+    }
+  }])
+
+  bootstrap_action {
+    name = "install-python-deps"
+    path = "s3://${var.raw_bucket_name}/${aws_s3_object.bootstrap_script.key}"
+  }
 
   master_instance_group {
-    instance_type  = var.master_instance_type
+    instance_type  = var.master_instance_type   # r5.xlarge
     instance_count = var.enable_multi_master ? 3 : 1
   }
 
   core_instance_group {
-    instance_type  = var.core_instance_type
-    instance_count = var.core_instance_count   # on-demand — holds state
+    instance_type  = var.core_instance_type     # r5.2xlarge
+    instance_count = var.core_instance_count    # 2, on-demand
   }
 
   step {
@@ -612,13 +638,20 @@ if __name__ == &quot;__main__&quot;:
   }
 }
 
-# Spot task nodes — stateless, safe to interrupt, scale independently
+# Task nodes: real EMR autoscaling policy (spec: 2-20, spot), not a flat count.
 resource "aws_emr_instance_group" "task" {
   cluster_id     = aws_emr_cluster.streaming.id
-  name           = "task"
-  instance_type  = var.task_instance_type
+  instance_type  = var.task_instance_type       # r5.2xlarge
   instance_count = var.task_instance_count
   bid_price      = var.task_spot_bid_price != "" ? var.task_spot_bid_price : null
+
+  autoscaling_policy = jsonencode({
+    Constraints = { MinCapacity = var.task_min_capacity, MaxCapacity = var.task_max_capacity }
+    Rules = [
+      # scale out below 15% YARN memory available, scale in above 75% —
+      # full CloudWatchAlarmDefinition blocks omitted here for length
+    ]
+  })
 }</code></pre>
   <p style="color:var(--fg-dim); font-size:0.9rem;">
     Note the split: core nodes are always on-demand (they hold cluster
@@ -807,34 +840,31 @@ if __name__ == &quot;__main__&quot;:
     idle:
   </p>
   <div class="filename">terraform/modules/scoring/main.tf (excerpt)</div>
-  <pre><code>resource "aws_apigatewayv2_route" "score" {
+  <pre><code>resource "aws_lambda_function" "scoring" {
+  function_name = "${var.project}-${var.environment}-scoring"
+  role          = aws_iam_role.scoring.arn
+  package_type  = "Image"
+  image_uri     = "${var.ecr_repository_url}:${var.image_tag}"
+  timeout       = 5
+  # 2048MB gives ~1.2 vCPU for parallelized DynamoDB batch-gets + XGBoost
+  # inference within the sub-100ms budget.
+  memory_size = 2048
+  publish     = true
+
+  environment {
+    variables = {
+      FEATURES_TABLE = var.features_table_name
+      MODEL_BUCKET   = aws_s3_bucket.model.bucket
+      MODEL_KEY      = "v2/xgb_fraud_model.bin"
+    }
+  }
+}
+
+resource "aws_apigatewayv2_route" "score" {
   api_id             = aws_apigatewayv2_api.scoring.id
   route_key          = "POST /score"
   target             = "integrations/${aws_apigatewayv2_integration.scoring.id}"
   authorization_type = "AWS_IAM"
-}
-
-resource "aws_appautoscaling_target" "scoring" {
-  count              = var.enable_provisioned_concurrency ? 1 : 0
-  service_namespace  = "lambda"
-  resource_id        = "function:${aws_lambda_function.scoring.function_name}:${aws_lambda_alias.live.name}"
-  scalable_dimension = "lambda:function:ProvisionedConcurrency"
-  min_capacity       = 0
-  max_capacity       = var.peak_provisioned_concurrency
-}
-
-resource "aws_appautoscaling_scheduled_action" "scale_up" {
-  count               = var.enable_provisioned_concurrency ? 1 : 0
-  name                = "${var.project}-${var.environment}-scoring-peak-up"
-  service_namespace   = aws_appautoscaling_target.scoring[0].service_namespace
-  resource_id         = aws_appautoscaling_target.scoring[0].resource_id
-  scalable_dimension  = aws_appautoscaling_target.scoring[0].scalable_dimension
-  schedule            = var.peak_start_cron   # e.g. cron(0 8 * * ? *)
-
-  scalable_target_action {
-    min_capacity = var.peak_provisioned_concurrency
-    max_capacity = var.peak_provisioned_concurrency
-  }
 }</code></pre>
 
   <h2 id="training">Training: nightly transient EMR</h2>
