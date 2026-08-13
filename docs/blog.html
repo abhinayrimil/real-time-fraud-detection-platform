@@ -125,7 +125,12 @@ flowchart LR
     consumer does an upsert (it does — see the feature store section).
   </p>
   <div class="filename">lambdas/ingest/handler.py</div>
-  <pre><code>"""SQS batch -> validate -> S3 raw zone (idempotent key) -> publish SNS.
+  <pre><code>&quot;&quot;&quot;SQS FIFO batch -&gt; validate -&gt; S3 raw zone (Parquet, idempotent key) -&gt;
+publish SNS.
+
+FIFO per FINSEC-FRAUD-RT-01: the producer (payment gateway) sets
+MessageDeduplicationId=$tx_id and MessageGroupId=user_id on send — that&#x27;s
+a producer-side contract, nothing to configure on the consumer side here.
 
 Idempotency: the S3 key is deterministic from transaction_id, so SQS
 redelivery after a partial failure (S3 written, Lambda died before SNS
@@ -133,18 +138,20 @@ publish) safely overwrites the same object instead of duplicating data.
 A duplicate SNS publish on redelivery is fine as long as the downstream
 feature-updater does an upsert (DynamoDB PutItem is naturally idempotent).
 
-boto3 clients are created lazily so this module (and its self-check) can be
-imported/run without boto3 installed — only real Lambda invocations need it.
-"""
+Raw zone is Parquet, not JSON, so the streaming job can read it directly
+with `.format(&quot;parquet&quot;)`. boto3/pyarrow are imported lazily so this
+module (and its self-check) still runs without them installed — only real
+Lambda invocations need both.
+&quot;&quot;&quot;
 
 import json
 import os
 from datetime import datetime, timezone
 
-REQUIRED_FIELDS = ("transaction_id", "user_id", "device_id", "amount", "timestamp")
+REQUIRED_FIELDS = (&quot;transaction_id&quot;, &quot;user_id&quot;, &quot;device_id&quot;, &quot;amount&quot;, &quot;timestamp&quot;)
 
-RAW_BUCKET = os.environ.get("RAW_BUCKET", "")
-SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "")
+RAW_BUCKET = os.environ.get(&quot;RAW_BUCKET&quot;, &quot;&quot;)
+SNS_TOPIC_ARN = os.environ.get(&quot;SNS_TOPIC_ARN&quot;, &quot;&quot;)
 
 _clients = {}
 
@@ -153,27 +160,47 @@ def get_clients():
     if not _clients:
         import boto3
 
-        _clients["s3"] = boto3.client("s3")
-        _clients["sns"] = boto3.client("sns")
-    return _clients["s3"], _clients["sns"]
+        _clients[&quot;s3&quot;] = boto3.client(&quot;s3&quot;)
+        _clients[&quot;sns&quot;] = boto3.client(&quot;sns&quot;)
+    return _clients[&quot;s3&quot;], _clients[&quot;sns&quot;]
 
 
-def validate_transaction(transaction: dict) -> bool:
-    return all(field in transaction and transaction[field] not in (None, "") for field in REQUIRED_FIELDS)
+def validate_transaction(transaction: dict) -&gt; bool:
+    return all(field in transaction and transaction[field] not in (None, &quot;&quot;) for field in REQUIRED_FIELDS)
 
 
-def s3_key_for(transaction: dict) -> str:
-    ts = datetime.fromisoformat(str(transaction["timestamp"]).replace("Z", "+00:00"))
+def s3_key_for(transaction: dict) -&gt; str:
+    ts = datetime.fromisoformat(str(transaction[&quot;timestamp&quot;]).replace(&quot;Z&quot;, &quot;+00:00&quot;))
     ts = ts.astimezone(timezone.utc)
-    return f"date={ts:%Y-%m-%d}/hour={ts:%H}/{transaction['transaction_id']}.json"
+    return f&quot;date={ts:%Y-%m-%d}/hour={ts:%H}/{transaction[&#x27;transaction_id&#x27;]}.parquet&quot;
+
+
+def transaction_to_parquet_bytes(transaction: dict) -&gt; bytes:
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pa.table(
+        {
+            &quot;transaction_id&quot;: [transaction[&quot;transaction_id&quot;]],
+            &quot;user_id&quot;: [transaction[&quot;user_id&quot;]],
+            &quot;device_id&quot;: [transaction[&quot;device_id&quot;]],
+            &quot;amount&quot;: [float(transaction[&quot;amount&quot;])],
+            &quot;timestamp&quot;: [transaction[&quot;timestamp&quot;]],
+        }
+    )
+    buf = io.BytesIO()
+    pq.write_table(table, buf)
+    return buf.getvalue()
 
 
 def lambda_handler(event, context):
     s3, sns = get_clients()
     processed, skipped = 0, 0
 
-    for record in event.get("Records", []):
-        transaction = json.loads(record["body"])
+    for record in event.get(&quot;Records&quot;, []):
+        transaction = json.loads(record[&quot;body&quot;])
 
         if not validate_transaction(transaction):
             skipped += 1
@@ -183,32 +210,46 @@ def lambda_handler(event, context):
         s3.put_object(
             Bucket=RAW_BUCKET,
             Key=key,
-            Body=json.dumps(transaction).encode("utf-8"),
-            ContentType="application/json",
+            Body=transaction_to_parquet_bytes(transaction),
+            ContentType=&quot;application/octet-stream&quot;,
         )
 
         sns.publish(
             TopicArn=SNS_TOPIC_ARN,
-            Message=json.dumps({"transaction_id": transaction["transaction_id"], "s3_key": key}),
+            Message=json.dumps({&quot;transaction_id&quot;: transaction[&quot;transaction_id&quot;], &quot;s3_key&quot;: key}),
         )
         processed += 1
 
-    return {"processed": processed, "skipped": skipped}
+    return {&quot;processed&quot;: processed, &quot;skipped&quot;: skipped}
 
 
-if __name__ == "__main__":
+if __name__ == &quot;__main__&quot;:
     fake_txn = {
-        "transaction_id": "txn-123",
-        "user_id": "user-1",
-        "device_id": "device-1",
-        "amount": 42.50,
-        "timestamp": "2026-08-12T10:30:00Z",
+        &quot;transaction_id&quot;: &quot;txn-123&quot;,
+        &quot;user_id&quot;: &quot;user-1&quot;,
+        &quot;device_id&quot;: &quot;device-1&quot;,
+        &quot;amount&quot;: 42.50,
+        &quot;timestamp&quot;: &quot;2026-08-12T10:30:00Z&quot;,
     }
     assert validate_transaction(fake_txn)
-    assert not validate_transaction({**fake_txn, "amount": None})
+    assert not validate_transaction({**fake_txn, &quot;amount&quot;: None})
     key = s3_key_for(fake_txn)
-    assert key == "date=2026-08-12/hour=10/txn-123.json", key
-    print("ingest handler self-check passed:", key)
+    assert key == &quot;date=2026-08-12/hour=10/txn-123.parquet&quot;, key
+
+    try:
+        parquet_bytes = transaction_to_parquet_bytes(fake_txn)
+        assert parquet_bytes[:4] == b&quot;PAR1&quot;, &quot;not a valid parquet file&quot;
+
+        import io
+
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(io.BytesIO(parquet_bytes))
+        assert table.num_rows == 1
+        assert table.column(&quot;transaction_id&quot;)[0].as_py() == &quot;txn-123&quot;
+        print(&quot;ingest handler self-check passed (parquet round-trip):&quot;, key)
+    except ImportError:
+        print(&quot;pyarrow not installed — skipping parquet round-trip check (key logic verified above).&quot;)
 </code></pre>
 
   <p>The Terraform side — SQS with a dead-letter queue, and a KMS-encrypted queue so nothing sits in plaintext even in transit through the queue:</p>
@@ -258,26 +299,30 @@ resource "aws_lambda_event_source_mapping" "ingest" {
     scenario the ingest Lambda has to handle.
   </p>
   <div class="filename">lambdas/feature_updater/handler.py</div>
-  <pre><code>"""SNS-triggered -> fetch the raw transaction from S3 -> upsert DynamoDB
+  <pre><code>&quot;&quot;&quot;SNS-triggered -&gt; fetch the raw transaction from S3 -&gt; upsert DynamoDB
 feature item.
 
-Upsert is a PutItem of the *latest known* attributes for the entity, not an
+Item shape and key schema follow FINSEC-FRAUD-RT-01&#x27;s FraudFeatureStore
+design: PK = ENTITY#USER#{user_id}, SK = AGG_REALTIME_V1. Upsert is a
+PutItem of the *latest known* attributes for the entity, not an
 incrementing counter — that keeps it naturally idempotent under duplicate
-SNS delivery (see lambdas/ingest/handler.py). Windowed aggregates (rolling
-counts, sums) are computed by the streaming Spark job, not here; this Lambda
-exists to keep the feature store fresh for entities with no active stream
-window yet (e.g. a brand-new device).
+SNS delivery (see lambdas/ingest/handler.py, which is idempotent under
+FIFO SQS redelivery for the same reason). Windowed aggregates
+(tx_count_5m, tx_sum_amount_5m, etc.) are computed by the streaming Spark
+job, not here; this Lambda exists to keep the feature store fresh for
+entities with no active stream window yet (e.g. a brand-new device).
 
 boto3 clients are created lazily so this module (and its self-check) can be
 imported/run without boto3 installed.
-"""
+&quot;&quot;&quot;
 
 import json
 import os
 import time
 
-FEATURES_TABLE = os.environ.get("FEATURES_TABLE", "")
+FEATURES_TABLE = os.environ.get(&quot;FEATURES_TABLE&quot;, &quot;&quot;)
 FEATURE_TTL_SECONDS = 24 * 60 * 60
+FEATURE_SET = &quot;AGG_REALTIME_V1&quot;
 
 _clients = {}
 
@@ -286,20 +331,21 @@ def get_clients():
     if not _clients:
         import boto3
 
-        _clients["s3"] = boto3.client("s3")
-        _clients["dynamodb"] = boto3.resource("dynamodb")
-    return _clients["s3"], _clients["dynamodb"]
+        _clients[&quot;s3&quot;] = boto3.client(&quot;s3&quot;)
+        _clients[&quot;dynamodb&quot;] = boto3.resource(&quot;dynamodb&quot;)
+    return _clients[&quot;s3&quot;], _clients[&quot;dynamodb&quot;]
 
 
-def build_feature_item(transaction: dict, window: str = "latest") -> dict:
+def build_feature_item(transaction: dict) -&gt; dict:
     return {
-        "entity_id": transaction["user_id"],
-        "window": window,
-        "device_id": transaction["device_id"],
-        "last_amount": str(transaction["amount"]),
-        "last_transaction_id": transaction["transaction_id"],
-        "last_transaction_ts": transaction["timestamp"],
-        "expires_at": int(time.time()) + FEATURE_TTL_SECONDS,
+        &quot;PK&quot;: f&quot;ENTITY#USER#{transaction[&#x27;user_id&#x27;]}&quot;,
+        &quot;SK&quot;: FEATURE_SET,
+        &quot;device_id&quot;: transaction[&quot;device_id&quot;],
+        &quot;tx_count_5m&quot;: 1,
+        &quot;tx_sum_amount_5m&quot;: str(transaction[&quot;amount&quot;]),
+        &quot;last_transaction_id&quot;: transaction[&quot;transaction_id&quot;],
+        &quot;last_updated_timestamp&quot;: int(time.time()),
+        &quot;ttl&quot;: int(time.time()) + FEATURE_TTL_SECONDS,
     }
 
 
@@ -308,31 +354,31 @@ def lambda_handler(event, context):
     table = dynamodb.Table(FEATURES_TABLE)
     updated = 0
 
-    for record in event.get("Records", []):
-        notification = json.loads(record["Sns"]["Message"])
-        bucket = notification.get("bucket") or os.environ.get("RAW_BUCKET", "")
-        obj = s3.get_object(Bucket=bucket, Key=notification["s3_key"])
-        transaction = json.loads(obj["Body"].read())
+    for record in event.get(&quot;Records&quot;, []):
+        notification = json.loads(record[&quot;Sns&quot;][&quot;Message&quot;])
+        bucket = notification.get(&quot;bucket&quot;) or os.environ.get(&quot;RAW_BUCKET&quot;, &quot;&quot;)
+        obj = s3.get_object(Bucket=bucket, Key=notification[&quot;s3_key&quot;])
+        transaction = json.loads(obj[&quot;Body&quot;].read())
 
         table.put_item(Item=build_feature_item(transaction))
         updated += 1
 
-    return {"updated": updated}
+    return {&quot;updated&quot;: updated}
 
 
-if __name__ == "__main__":
+if __name__ == &quot;__main__&quot;:
     fake_txn = {
-        "transaction_id": "txn-123",
-        "user_id": "user-1",
-        "device_id": "device-1",
-        "amount": 42.50,
-        "timestamp": "2026-08-12T10:30:00Z",
+        &quot;transaction_id&quot;: &quot;txn-123&quot;,
+        &quot;user_id&quot;: &quot;usr_99812&quot;,
+        &quot;device_id&quot;: &quot;dev_4412&quot;,
+        &quot;amount&quot;: 42.50,
+        &quot;timestamp&quot;: &quot;2026-08-12T10:30:00Z&quot;,
     }
     item = build_feature_item(fake_txn)
-    assert item["entity_id"] == "user-1"
-    assert item["window"] == "latest"
-    assert item["expires_at"] > time.time()
-    print("feature_updater handler self-check passed:", item)
+    assert item[&quot;PK&quot;] == &quot;ENTITY#USER#usr_99812&quot;, item[&quot;PK&quot;]
+    assert item[&quot;SK&quot;] == &quot;AGG_REALTIME_V1&quot;
+    assert item[&quot;ttl&quot;] &gt; time.time()
+    print(&quot;feature_updater handler self-check passed:&quot;, item)
 </code></pre>
   <p>The table itself — on-demand billing (no capacity guessing for spiky transaction traffic) with point-in-time recovery on, since scoring decisions depend on this data being intact:</p>
   <div class="filename">terraform/modules/feature-store/main.tf (excerpt)</div>
@@ -372,110 +418,138 @@ if __name__ == "__main__":
     of re-deriving everything from raw JSON every night).
   </p>
   <div class="filename">spark/streaming_feature_job.py</div>
-  <pre><code>"""Structured Streaming: read raw transaction JSON from S3, compute windowed
-aggregates (e.g. transaction count per device in the last 5 minutes) with
-watermarking, write results to the DynamoDB feature store and to S3 as
+  <pre><code>&quot;&quot;&quot;Structured Streaming: read raw transaction Parquet from S3, compute
+sliding-window aggregates per user with watermarking, write results to the
+DynamoDB feature store (FraudFeatureStore, PK/SK schema) and to S3 as
 Parquet for downstream training.
 
+Per FINSEC-FRAUD-RT-01: 5-minute window sliding every 1 minute, 5-second
+micro-batch trigger, maxFilesPerTrigger=1000 to bound per-batch S3 listing
+cost on a busy raw zone.
+
 This is a skeleton: the read/window/write shape is real and runnable on an
-EMR cluster with the pyspark + spark-sql-kafka/foreachBatch DynamoDB writer
-dependencies. The DynamoDB write path is intentionally left as a
-foreachBatch hook (writing to DynamoDB isn't a Spark built-in sink) rather
-than faked, so a real implementation only has to fill in that one function.
-"""
+EMR cluster with the pyspark dependencies. The DynamoDB write path is
+intentionally left as a foreachBatch hook (writing to DynamoDB isn&#x27;t a
+Spark built-in sink) rather than faked, so a real implementation only has
+to fill in that one function.
+&quot;&quot;&quot;
 
 import argparse
 import sys
 
-WATERMARK_DELAY = "10 minutes"
-WINDOW_DURATION = "5 minutes"
+WATERMARK_DELAY = &quot;10 minutes&quot;
+WINDOW_DURATION = &quot;5 minutes&quot;
+WINDOW_SLIDE = &quot;1 minute&quot;
+TRIGGER_INTERVAL = &quot;5 seconds&quot;
+MAX_FILES_PER_TRIGGER = 1000
+FEATURE_SET = &quot;AGG_REALTIME_V1&quot;
 
 
 def build_windowed_aggregates(df):
-    """Pure transform: raw transaction stream -> windowed per-device counts.
+    &quot;&quot;&quot;Pure transform: raw transaction stream -&gt; sliding-window per-user
+    aggregates.
 
-    Kept separate from I/O so it's unit-testable without a running cluster.
-    """
+    Kept separate from I/O so it&#x27;s unit-testable without a running cluster.
+    &quot;&quot;&quot;
     from pyspark.sql import functions as F
 
     return (
-        df.withWatermark("timestamp", WATERMARK_DELAY)
+        df.withWatermark(&quot;timestamp&quot;, WATERMARK_DELAY)
         .groupBy(
-            F.window("timestamp", WINDOW_DURATION),
-            F.col("device_id"),
+            F.window(&quot;timestamp&quot;, WINDOW_DURATION, WINDOW_SLIDE),
+            F.col(&quot;user_id&quot;),
         )
         .agg(
-            F.count("transaction_id").alias("txn_count"),
-            F.avg("amount").alias("avg_amount"),
+            F.count(&quot;transaction_id&quot;).alias(&quot;tx_count_5m&quot;),
+            F.sum(&quot;amount&quot;).alias(&quot;tx_sum_amount_5m&quot;),
+            F.avg(&quot;amount&quot;).alias(&quot;avg_amount_5m&quot;),
         )
     )
 
 
 def write_batch_to_dynamodb(batch_df, batch_id, features_table):
-    """foreachBatch hook — real implementation upserts each row via the
-    DynamoDB boto3 resource (or the Spark-DynamoDB connector) keyed on
-    device_id + window start, mirroring lambdas/feature_updater's item
-    shape."""
+    &quot;&quot;&quot;foreachBatch hook — upserts each row via the DynamoDB boto3
+    batch_writer, keyed on the FraudFeatureStore PK/SK schema
+    (ENTITY#USER#{user_id} / AGG_REALTIME_V1), mirroring
+    lambdas/feature_updater&#x27;s item shape.&quot;&quot;&quot;
     batch_df.foreachPartition(lambda rows: _write_partition(rows, features_table))
 
 
 def _write_partition(rows, features_table):
     import boto3
 
-    table = boto3.resource("dynamodb").Table(features_table)
-    for row in rows:
-        table.put_item(
-            Item={
-                "entity_id": row["device_id"],
-                "window": str(row["window"]["start"]),
-                "txn_count": row["txn_count"],
-                "avg_amount": str(row["avg_amount"]),
-            }
-        )
+    dynamodb = boto3.resource(&quot;dynamodb&quot;)
+    table = dynamodb.Table(features_table)
+
+    with table.batch_writer() as batch:
+        for row in rows:
+            batch.put_item(
+                Item={
+                    &quot;PK&quot;: f&quot;ENTITY#USER#{row[&#x27;user_id&#x27;]}&quot;,
+                    &quot;SK&quot;: FEATURE_SET,
+                    &quot;tx_count_5m&quot;: int(row[&quot;tx_count_5m&quot;]),
+                    &quot;tx_sum_amount_5m&quot;: str(row[&quot;tx_sum_amount_5m&quot;]),
+                    &quot;avg_amount_5m&quot;: str(row[&quot;avg_amount_5m&quot;]),
+                    &quot;last_updated_timestamp&quot;: int(row[&quot;window&quot;][&quot;end&quot;].timestamp()),
+                }
+            )
 
 
 def main(raw_bucket, processed_bucket, features_table):
     from pyspark.sql import SparkSession
     from pyspark.sql.types import StructType, StructField, StringType, DoubleType, TimestampType
 
-    spark = SparkSession.builder.appName("streaming-feature-job").getOrCreate()
+    spark = (
+        SparkSession.builder.appName(&quot;FraudRealTimeFeatureEngine&quot;)
+        .config(&quot;spark.sql.shuffle.partitions&quot;, &quot;200&quot;)
+        .config(&quot;spark.sql.adaptive.enabled&quot;, &quot;true&quot;)
+        .config(&quot;spark.streaming.stopGracefullyOnShutdown&quot;, &quot;true&quot;)
+        .getOrCreate()
+    )
 
     schema = StructType(
         [
-            StructField("transaction_id", StringType()),
-            StructField("user_id", StringType()),
-            StructField("device_id", StringType()),
-            StructField("amount", DoubleType()),
-            StructField("timestamp", TimestampType()),
+            StructField(&quot;transaction_id&quot;, StringType(), False),
+            StructField(&quot;user_id&quot;, StringType(), False),
+            StructField(&quot;device_id&quot;, StringType(), False),
+            StructField(&quot;amount&quot;, DoubleType(), False),
+            StructField(&quot;timestamp&quot;, TimestampType(), False),
         ]
     )
 
-    raw = spark.readStream.schema(schema).json(f"s3://{raw_bucket}/date=*/hour=*/")
+    raw = (
+        spark.readStream.format(&quot;parquet&quot;)
+        .schema(schema)
+        .option(&quot;maxFilesPerTrigger&quot;, MAX_FILES_PER_TRIGGER)
+        .load(f&quot;s3://{raw_bucket}/&quot;)
+    )
     windowed = build_windowed_aggregates(raw)
 
     parquet_query = (
-        windowed.writeStream.format("parquet")
-        .option("path", f"s3://{processed_bucket}/features/")
-        .option("checkpointLocation", f"s3://{processed_bucket}/_checkpoints/parquet/")
-        .outputMode("append")
+        windowed.writeStream.format(&quot;parquet&quot;)
+        .option(&quot;path&quot;, f&quot;s3://{processed_bucket}/features/&quot;)
+        .option(&quot;checkpointLocation&quot;, f&quot;s3://{processed_bucket}/_checkpoints/parquet/&quot;)
+        .outputMode(&quot;append&quot;)
+        .trigger(processingTime=TRIGGER_INTERVAL)
         .start()
     )
 
     dynamodb_query = (
         windowed.writeStream.foreachBatch(lambda df, batch_id: write_batch_to_dynamodb(df, batch_id, features_table))
-        .option("checkpointLocation", f"s3://{processed_bucket}/_checkpoints/dynamodb/")
-        .outputMode("update")
+        .option(&quot;checkpointLocation&quot;, f&quot;s3://{processed_bucket}/_checkpoints/dynamodb/&quot;)
+        .outputMode(&quot;update&quot;)
+        .trigger(processingTime=TRIGGER_INTERVAL)
         .start()
     )
 
     spark.streams.awaitAnyTermination()
 
 
-if __name__ == "__main__":
+if __name__ == &quot;__main__&quot;:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--raw-bucket")
-    parser.add_argument("--processed-bucket")
-    parser.add_argument("--features-table")
+    parser.add_argument(&quot;--raw-bucket&quot;)
+    parser.add_argument(&quot;--processed-bucket&quot;)
+    parser.add_argument(&quot;--features-table&quot;)
     args, _ = parser.parse_known_args()
 
     if args.raw_bucket and args.processed_bucket and args.features_table:
@@ -486,16 +560,17 @@ if __name__ == "__main__":
     try:
         from pyspark.sql import SparkSession
 
-        spark = SparkSession.builder.master("local[1]").appName("selfcheck").getOrCreate()
-        data = [("txn-1", "u1", "d1", 10.0, "2026-08-12 10:00:00")]
-        df = spark.createDataFrame(data, ["transaction_id", "user_id", "device_id", "amount", "timestamp"])
-        df = df.withColumn("timestamp", df["timestamp"].cast("timestamp"))
+        spark = SparkSession.builder.master(&quot;local[1]&quot;).appName(&quot;selfcheck&quot;).getOrCreate()
+        data = [(&quot;txn-1&quot;, &quot;usr_1&quot;, &quot;dev_1&quot;, 10.0, &quot;2026-08-12 10:00:00&quot;)]
+        df = spark.createDataFrame(data, [&quot;transaction_id&quot;, &quot;user_id&quot;, &quot;device_id&quot;, &quot;amount&quot;, &quot;timestamp&quot;])
+        df = df.withColumn(&quot;timestamp&quot;, df[&quot;timestamp&quot;].cast(&quot;timestamp&quot;))
         result = build_windowed_aggregates(df)
-        assert "txn_count" in result.columns
-        print("streaming_feature_job self-check passed:", result.columns)
+        assert &quot;tx_count_5m&quot; in result.columns
+        assert &quot;tx_sum_amount_5m&quot; in result.columns
+        print(&quot;streaming_feature_job self-check passed:&quot;, result.columns)
         spark.stop()
     except ImportError:
-        print("pyspark not installed — skipping runtime self-check (arg-parsing self-check only).")
+        print(&quot;pyspark not installed — skipping runtime self-check (arg-parsing self-check only).&quot;)
         assert build_windowed_aggregates.__doc__ is not None
 </code></pre>
   <p>
@@ -561,89 +636,166 @@ resource "aws_emr_instance_group" "task" {
     all before the payment is approved.
   </p>
   <div class="filename">lambdas/scoring/handler.py</div>
-  <pre><code>"""API Gateway (HTTP API, AWS_IAM-authed) proxy event -> read DynamoDB
-features -> score via the MLeap model bundle cached in /tmp -> return a
-fraud probability + decision.
+  <pre><code>&quot;&quot;&quot;API Gateway (HTTP API, AWS_IAM-authed) proxy event -&gt; parallel DynamoDB
+point reads (user + device features) -&gt; XGBoost inference -&gt; decision.
 
-The MLeap bundle itself needs a JVM-based scorer (or an MLeap Python
-runtime) which is out of scope for this stub — score() below is a
-placeholder that a real implementation replaces with an MLeap bundle
-inference call. What's real here: the DynamoDB read, the S3-backed model
-cache across warm invocations, and the request/response contract.
+Per FINSEC-FRAUD-RT-01&#x27;s latency budget (target 35ms, SLA &lt;100ms end to
+end): boto3 is configured for fast-fail rather than default retry/timeout
+behavior, the model is loaded once and cached across warm invocations (not
+per-request), and user+device feature reads happen in a single
+BatchGetItem call rather than two sequential GetItems.
 
-boto3 clients are created lazily so this module (and its self-check) can be
-imported/run without boto3 installed.
-"""
+Circuit breaker: any exception anywhere in the handler returns HTTP 200
+with decision=REVIEW rather than a 5xx — a scoring outage should degrade
+to &quot;send this transaction to manual review,&quot; not block the payment API
+with an error it has to handle specially.
+
+boto3/xgboost/numpy are imported lazily so this module (and its
+self-check) can be imported/run without them installed. The model itself
+is cached lazily too (module-level, populated on first real invocation)
+rather than at import time, for the same testability reason — the warm-
+start benefit is identical either way since Lambda reuses the execution
+environment&#x27;s global state across invocations.
+&quot;&quot;&quot;
 
 import json
 import os
 
-FEATURES_TABLE = os.environ.get("FEATURES_TABLE", "")
-MODEL_BUCKET = os.environ.get("MODEL_BUCKET", "")
-MODEL_KEY = os.environ.get("MODEL_KEY", "current/model.mleap")
-MODEL_CACHE_PATH = "/tmp/model.mleap"
+FEATURES_TABLE = os.environ.get(&quot;FEATURES_TABLE&quot;, &quot;&quot;)
+MODEL_BUCKET = os.environ.get(&quot;MODEL_BUCKET&quot;, &quot;&quot;)
+MODEL_KEY = os.environ.get(&quot;MODEL_KEY&quot;, &quot;v2/xgb_fraud_model.bin&quot;)
+MODEL_CACHE_PATH = &quot;/tmp/xgb_fraud_model.bin&quot;
 
-FRAUD_THRESHOLD = 0.5
+FRAUD_THRESHOLD = 0.85
+FEATURE_SET = &quot;AGG_REALTIME_V1&quot;
 
-_clients = {}
-_model_loaded = False
+_state = {}
 
 
-def get_clients():
-    if not _clients:
+def get_dynamodb_table():
+    if &quot;table&quot; not in _state:
         import boto3
+        from botocore.config import Config
 
-        _clients["s3"] = boto3.client("s3")
-        _clients["dynamodb"] = boto3.resource("dynamodb")
-    return _clients["s3"], _clients["dynamodb"]
+        # Every millisecond counts inside a 100ms budget: fail fast rather
+        # than let the SDK&#x27;s default retry/timeout behavior eat the budget.
+        boto_config = Config(
+            retries={&quot;max_attempts&quot;: 1, &quot;mode&quot;: &quot;standard&quot;},
+            connect_timeout=0.05,
+            read_timeout=0.05,
+        )
+        dynamodb = boto3.resource(&quot;dynamodb&quot;, config=boto_config)
+        _state[&quot;table&quot;] = dynamodb.Table(FEATURES_TABLE)
+    return _state[&quot;table&quot;]
 
 
-def ensure_model_cached(s3):
-    global _model_loaded
-    if _model_loaded and os.path.exists(MODEL_CACHE_PATH):
-        return
-    s3.download_file(MODEL_BUCKET, MODEL_KEY, MODEL_CACHE_PATH)
-    _model_loaded = True
+def get_model():
+    if &quot;model&quot; not in _state:
+        import boto3
+        import xgboost as xgb
+
+        boto3.client(&quot;s3&quot;).download_file(MODEL_BUCKET, MODEL_KEY, MODEL_CACHE_PATH)
+        model = xgb.Booster()
+        model.load_model(MODEL_CACHE_PATH)
+        _state[&quot;model&quot;] = model
+    return _state[&quot;model&quot;]
 
 
-def score(features: dict) -> float:
-    """Placeholder scorer — real implementation loads the cached MLeap
-    bundle and runs inference. Kept deterministic here so the request/
-    response contract is testable without a real model artifact."""
-    last_amount = float(features.get("last_amount", 0) or 0)
-    return min(last_amount / 10000.0, 1.0)
+def fetch_features(user_id: str, device_id: str = None) -&gt; dict:
+    &quot;&quot;&quot;Parallel point reads via a single BatchGetItem — user features
+    always, device features too when device_id is present on the payload.&quot;&quot;&quot;
+    keys = [{&quot;PK&quot;: f&quot;ENTITY#USER#{user_id}&quot;, &quot;SK&quot;: FEATURE_SET}]
+    if device_id:
+        keys.append({&quot;PK&quot;: f&quot;ENTITY#DEVICE#{device_id}&quot;, &quot;SK&quot;: FEATURE_SET})
+
+    table = get_dynamodb_table()
+    response = table.meta.client.batch_get_item(RequestItems={FEATURES_TABLE: {&quot;Keys&quot;: keys}})
+    items = response.get(&quot;Responses&quot;, {}).get(FEATURES_TABLE, [])
+
+    user_features = next((i for i in items if i[&quot;PK&quot;].startswith(&quot;ENTITY#USER#&quot;)), {})
+    device_features = next((i for i in items if i[&quot;PK&quot;].startswith(&quot;ENTITY#DEVICE#&quot;)), {})
+    return {&quot;user&quot;: user_features, &quot;device&quot;: device_features}
+
+
+def build_feature_vector(amount: float, user_features: dict):
+    import numpy as np
+
+    tx_count_5m = float(user_features.get(&quot;tx_count_5m&quot;, 0))
+    tx_sum_amount_5m = float(user_features.get(&quot;tx_sum_amount_5m&quot;, 0.0))
+    return np.array([[amount, tx_count_5m, tx_sum_amount_5m]])
+
+
+def score(amount: float, user_features: dict) -&gt; float:
+    import xgboost as xgb
+
+    input_vector = build_feature_vector(amount, user_features)
+    dmatrix = xgb.DMatrix(input_vector)
+    model = get_model()
+    return float(model.predict(dmatrix)[0])
 
 
 def lambda_handler(event, context):
-    body = json.loads(event.get("body") or "{}")
-    entity_id = body.get("user_id")
-    if not entity_id:
-        return {"statusCode": 400, "body": json.dumps({"error": "user_id required"})}
+    try:
+        payload = json.loads(event[&quot;body&quot;])
+        transaction_id = payload[&quot;transaction_id&quot;]
+        user_id = payload[&quot;user_id&quot;]
+        device_id = payload.get(&quot;device_id&quot;)
+        amount = float(payload[&quot;amount&quot;])
 
-    s3, dynamodb = get_clients()
-    ensure_model_cached(s3)
+        features = fetch_features(user_id, device_id)
+        fraud_probability = score(amount, features[&quot;user&quot;])
+        decision = &quot;DECLINE&quot; if fraud_probability &gt; FRAUD_THRESHOLD else &quot;APPROVE&quot;
 
-    table = dynamodb.Table(FEATURES_TABLE)
-    response = table.get_item(Key={"entity_id": entity_id, "window": "latest"})
-    features = response.get("Item", {})
+        return {
+            &quot;statusCode&quot;: 200,
+            &quot;body&quot;: json.dumps(
+                {
+                    &quot;transaction_id&quot;: transaction_id,
+                    &quot;decision&quot;: decision,
+                    &quot;fraud_score&quot;: round(fraud_probability, 4),
+                }
+            ),
+        }
+    except Exception:
+        # Fail open to manual review, not closed with a 5xx the payment
+        # API has to special-case.
+        return {
+            &quot;statusCode&quot;: 200,
+            &quot;body&quot;: json.dumps({&quot;decision&quot;: &quot;REVIEW&quot;, &quot;reason&quot;: &quot;SERVICE_DEGRADED&quot;}),
+        }
 
-    probability = score(features)
-    decision = "decline" if probability >= FRAUD_THRESHOLD else "approve"
 
-    return {
-        "statusCode": 200,
-        "body": json.dumps({"fraud_probability": probability, "decision": decision}),
-    }
+if __name__ == &quot;__main__&quot;:
+    user_features = {&quot;tx_count_5m&quot;: &quot;4&quot;, &quot;tx_sum_amount_5m&quot;: &quot;1250.50&quot;}
 
+    vector = build_feature_vector(99.0, user_features)
+    assert vector.shape == (1, 3)
+    assert vector[0][0] == 99.0
 
-if __name__ == "__main__":
-    assert score({"last_amount": "5000"}) == 0.5
-    assert score({}) == 0.0
+    # score()/get_model() need xgboost + a real model file — skip
+    # gracefully if xgboost&#x27;s native lib can&#x27;t load in this environment,
+    # same treatment as spark/train_model.py&#x27;s self-check.
+    try:
+        import xgboost as xgb
 
-    event = {"body": json.dumps({"user_id": "user-1"})}
-    body = json.loads(event["body"])
-    assert body["user_id"] == "user-1"
-    print("scoring handler self-check passed")
+        # A real Booster needs to be trained before it can predict — train
+        # a throwaway one on tiny synthetic data matching this handler&#x27;s
+        # 3-feature shape, just to prove the DMatrix/predict plumbing
+        # works end to end without needing S3 access to a real model.
+        dtrain = xgb.DMatrix(vector, label=[0])
+        booster = xgb.train({&quot;objective&quot;: &quot;binary:logistic&quot;}, dtrain, num_boost_round=1)
+        prediction = booster.predict(xgb.DMatrix(vector))
+        assert 0.0 &lt;= float(prediction[0]) &lt;= 1.0
+        print(&quot;scoring handler self-check passed (xgboost DMatrix/predict plumbing verified)&quot;)
+    except Exception as exc:
+        print(f&quot;xgboost unavailable in this environment ({exc.__class__.__name__}) — &quot;
+              &quot;feature-vector logic verified above, skipped inference plumbing check.&quot;)
+
+    # Circuit breaker: malformed event must still return 200/REVIEW, never raise.
+    result = lambda_handler({&quot;body&quot;: &quot;not json&quot;}, None)
+    assert result[&quot;statusCode&quot;] == 200
+    assert json.loads(result[&quot;body&quot;])[&quot;decision&quot;] == &quot;REVIEW&quot;
+    print(&quot;circuit breaker self-check passed:&quot;, result[&quot;body&quot;])
 </code></pre>
   <p>
     Two things worth calling out on the infra side. First, the model is
@@ -695,17 +847,19 @@ resource "aws_appautoscaling_scheduled_action" "scale_up" {
     so the cluster tears itself down the moment the step finishes.
   </p>
   <div class="filename">lambdas/training_trigger/handler.py</div>
-  <pre><code>"""EventBridge (nightly) -> RunJobFlow: launches a transient EMR cluster
-that runs spark/training_job.py and terminates itself when the step
-finishes (KeepJobFlowAliveWhenNoSteps=False).
+  <pre><code>&quot;&quot;&quot;EventBridge (nightly) -&gt; RunJobFlow: launches a transient EMR cluster
+that runs the nightly feature-staging job (training_job.py, with
+salting.py on --py-files for the skewed merchant join) followed by
+train_model.py (native XGBoost training), then terminates itself
+(KeepJobFlowAliveWhenNoSteps=False).
 
 All cluster parameters come from environment variables set by the
 training-emr Terraform module, so this Lambda has no hardcoded
-infrastructure details — it's a thin RunJobFlow request builder.
+infrastructure details — it&#x27;s a thin RunJobFlow request builder.
 
 boto3 client is created lazily so this module (and its self-check) can be
 imported/run without boto3 installed.
-"""
+&quot;&quot;&quot;
 
 import os
 
@@ -713,73 +867,105 @@ _clients = {}
 
 
 def get_emr_client():
-    if "emr" not in _clients:
+    if &quot;emr&quot; not in _clients:
         import boto3
 
-        _clients["emr"] = boto3.client("emr")
-    return _clients["emr"]
+        _clients[&quot;emr&quot;] = boto3.client(&quot;emr&quot;)
+    return _clients[&quot;emr&quot;]
 
 
-def build_run_job_flow_args() -> dict:
+def build_run_job_flow_args() -&gt; dict:
     instance_groups = [
         {
-            "Name": "master",
-            "InstanceRole": "MASTER",
-            "InstanceType": os.environ["MASTER_INSTANCE_TYPE"],
-            "InstanceCount": 1,
+            &quot;Name&quot;: &quot;master&quot;,
+            &quot;InstanceRole&quot;: &quot;MASTER&quot;,
+            &quot;InstanceType&quot;: os.environ[&quot;MASTER_INSTANCE_TYPE&quot;],
+            &quot;InstanceCount&quot;: 1,
         },
         {
-            "Name": "core",
-            "InstanceRole": "CORE",
-            "InstanceType": os.environ["CORE_INSTANCE_TYPE"],
-            "InstanceCount": int(os.environ["CORE_INSTANCE_COUNT"]),
+            &quot;Name&quot;: &quot;core&quot;,
+            &quot;InstanceRole&quot;: &quot;CORE&quot;,
+            &quot;InstanceType&quot;: os.environ[&quot;CORE_INSTANCE_TYPE&quot;],
+            &quot;InstanceCount&quot;: int(os.environ[&quot;CORE_INSTANCE_COUNT&quot;]),
         },
     ]
 
     task_group = {
-        "Name": "task",
-        "InstanceRole": "TASK",
-        "InstanceType": os.environ["TASK_INSTANCE_TYPE"],
-        "InstanceCount": int(os.environ["TASK_INSTANCE_COUNT"]),
-        "Market": "ON_DEMAND",
+        &quot;Name&quot;: &quot;task&quot;,
+        &quot;InstanceRole&quot;: &quot;TASK&quot;,
+        &quot;InstanceType&quot;: os.environ[&quot;TASK_INSTANCE_TYPE&quot;],
+        &quot;InstanceCount&quot;: int(os.environ[&quot;TASK_INSTANCE_COUNT&quot;]),
+        &quot;Market&quot;: &quot;ON_DEMAND&quot;,
     }
-    if os.environ.get("TASK_SPOT_BID_PRICE"):
-        task_group["Market"] = "SPOT"
-        task_group["BidPrice"] = os.environ["TASK_SPOT_BID_PRICE"]
+    if os.environ.get(&quot;TASK_SPOT_BID_PRICE&quot;):
+        task_group[&quot;Market&quot;] = &quot;SPOT&quot;
+        task_group[&quot;BidPrice&quot;] = os.environ[&quot;TASK_SPOT_BID_PRICE&quot;]
     instance_groups.append(task_group)
 
     return {
-        "Name": "fraud-detection-training",
-        "ReleaseLabel": os.environ["RELEASE_LABEL"],
-        "Applications": [{"Name": "Spark"}],
-        "LogUri": os.environ["LOG_URI"],
-        "ServiceRole": os.environ["SERVICE_ROLE_ARN"],
-        "JobFlowRole": os.environ["INSTANCE_PROFILE_ARN"],
-        "SecurityConfiguration": os.environ["SECURITY_CONFIGURATION"],
-        "Instances": {
-            "InstanceGroups": instance_groups,
-            "Ec2SubnetId": os.environ["SUBNET_ID"],
-            "AdditionalMasterSecurityGroups": [os.environ["SECURITY_GROUP_ID"]],
-            "AdditionalSlaveSecurityGroups": [os.environ["SECURITY_GROUP_ID"]],
-            "KeepJobFlowAliveWhenNoSteps": False,
-            "TerminationProtected": False,
-        },
-        "Steps": [
+        &quot;Name&quot;: &quot;fraud-detection-training&quot;,
+        &quot;ReleaseLabel&quot;: os.environ[&quot;RELEASE_LABEL&quot;],
+        &quot;Applications&quot;: [{&quot;Name&quot;: &quot;Spark&quot;}],
+        &quot;LogUri&quot;: os.environ[&quot;LOG_URI&quot;],
+        &quot;ServiceRole&quot;: os.environ[&quot;SERVICE_ROLE_ARN&quot;],
+        &quot;JobFlowRole&quot;: os.environ[&quot;INSTANCE_PROFILE_ARN&quot;],
+        &quot;SecurityConfiguration&quot;: os.environ[&quot;SECURITY_CONFIGURATION&quot;],
+        &quot;BootstrapActions&quot;: [
             {
-                "Name": "training-job",
-                "ActionOnFailure": "TERMINATE_CLUSTER",
-                "HadoopJarStep": {
-                    "Jar": "command-runner.jar",
-                    "Args": [
-                        "spark-submit",
-                        "--deploy-mode", "cluster",
-                        os.environ["SCRIPT_S3_PATH"],
-                        "--raw-bucket", os.environ["RAW_BUCKET"],
-                        "--processed-bucket", os.environ["PROCESSED_BUCKET"],
-                        "--model-bucket", os.environ["MODEL_BUCKET"],
-                    ],
+                &quot;Name&quot;: &quot;install-python-deps&quot;,
+                &quot;ScriptBootstrapAction&quot;: {&quot;Path&quot;: os.environ[&quot;BOOTSTRAP_S3_PATH&quot;]},
+            }
+        ],
+        &quot;Configurations&quot;: [
+            {
+                &quot;Classification&quot;: &quot;spark-defaults&quot;,
+                &quot;Properties&quot;: {
+                    &quot;spark.sql.shuffle.partitions&quot;: &quot;200&quot;,
+                    &quot;spark.sql.adaptive.enabled&quot;: &quot;true&quot;,
+                    &quot;spark.sql.adaptive.skewJoin.enabled&quot;: &quot;true&quot;,
+                    &quot;spark.executor.extraJavaOptions&quot;: &quot;-XX:+UseG1GC -XX:InitiatingHeapOccupancyPercent=35&quot;,
                 },
             }
+        ],
+        &quot;Instances&quot;: {
+            &quot;InstanceGroups&quot;: instance_groups,
+            &quot;Ec2SubnetId&quot;: os.environ[&quot;SUBNET_ID&quot;],
+            &quot;AdditionalMasterSecurityGroups&quot;: [os.environ[&quot;SECURITY_GROUP_ID&quot;]],
+            &quot;AdditionalSlaveSecurityGroups&quot;: [os.environ[&quot;SECURITY_GROUP_ID&quot;]],
+            &quot;KeepJobFlowAliveWhenNoSteps&quot;: False,
+            &quot;TerminationProtected&quot;: False,
+        },
+        &quot;Steps&quot;: [
+            {
+                &quot;Name&quot;: &quot;nightly-feature-staging&quot;,
+                &quot;ActionOnFailure&quot;: &quot;TERMINATE_CLUSTER&quot;,
+                &quot;HadoopJarStep&quot;: {
+                    &quot;Jar&quot;: &quot;command-runner.jar&quot;,
+                    &quot;Args&quot;: [
+                        &quot;spark-submit&quot;,
+                        &quot;--deploy-mode&quot;, &quot;cluster&quot;,
+                        &quot;--py-files&quot;, os.environ[&quot;SALTING_SCRIPT_S3_PATH&quot;],
+                        os.environ[&quot;SCRIPT_S3_PATH&quot;],
+                        &quot;--raw-bucket&quot;, os.environ[&quot;RAW_BUCKET&quot;],
+                        &quot;--processed-bucket&quot;, os.environ[&quot;PROCESSED_BUCKET&quot;],
+                        &quot;--model-bucket&quot;, os.environ[&quot;MODEL_BUCKET&quot;],
+                    ],
+                },
+            },
+            {
+                &quot;Name&quot;: &quot;train-model&quot;,
+                &quot;ActionOnFailure&quot;: &quot;TERMINATE_CLUSTER&quot;,
+                &quot;HadoopJarStep&quot;: {
+                    &quot;Jar&quot;: &quot;command-runner.jar&quot;,
+                    &quot;Args&quot;: [
+                        &quot;spark-submit&quot;,
+                        &quot;--deploy-mode&quot;, &quot;cluster&quot;,
+                        os.environ[&quot;TRAIN_MODEL_S3_PATH&quot;],
+                        &quot;--processed-bucket&quot;, os.environ[&quot;PROCESSED_BUCKET&quot;],
+                        &quot;--model-bucket&quot;, os.environ[&quot;MODEL_BUCKET&quot;],
+                    ],
+                },
+            },
         ],
     }
 
@@ -788,36 +974,42 @@ def lambda_handler(event, context):
     emr = get_emr_client()
     args = build_run_job_flow_args()
     response = emr.run_job_flow(**args)
-    return {"job_flow_id": response["JobFlowId"]}
+    return {&quot;job_flow_id&quot;: response[&quot;JobFlowId&quot;]}
 
 
-if __name__ == "__main__":
+if __name__ == &quot;__main__&quot;:
     os.environ.update(
         {
-            "RELEASE_LABEL": "emr-7.1.0",
-            "LOG_URI": "s3://raw-bucket/emr-logs/training/",
-            "SUBNET_ID": "subnet-fake",
-            "SECURITY_GROUP_ID": "sg-fake",
-            "SERVICE_ROLE_ARN": "arn:aws:iam::123456789012:role/fake-service",
-            "INSTANCE_PROFILE_ARN": "arn:aws:iam::123456789012:instance-profile/fake-ec2",
-            "SECURITY_CONFIGURATION": "fake-sec-config",
-            "MASTER_INSTANCE_TYPE": "m5.xlarge",
-            "CORE_INSTANCE_TYPE": "m5.xlarge",
-            "CORE_INSTANCE_COUNT": "2",
-            "TASK_INSTANCE_TYPE": "m5.xlarge",
-            "TASK_INSTANCE_COUNT": "2",
-            "TASK_SPOT_BID_PRICE": "0.10",
-            "SCRIPT_S3_PATH": "s3://raw-bucket/scripts/training_job.py",
-            "RAW_BUCKET": "raw-bucket",
-            "PROCESSED_BUCKET": "processed-bucket",
-            "MODEL_BUCKET": "model-bucket",
+            &quot;RELEASE_LABEL&quot;: &quot;emr-6.15.0&quot;,
+            &quot;LOG_URI&quot;: &quot;s3://raw-bucket/emr-logs/training/&quot;,
+            &quot;SUBNET_ID&quot;: &quot;subnet-fake&quot;,
+            &quot;SECURITY_GROUP_ID&quot;: &quot;sg-fake&quot;,
+            &quot;SERVICE_ROLE_ARN&quot;: &quot;arn:aws:iam::123456789012:role/fake-service&quot;,
+            &quot;INSTANCE_PROFILE_ARN&quot;: &quot;arn:aws:iam::123456789012:instance-profile/fake-ec2&quot;,
+            &quot;SECURITY_CONFIGURATION&quot;: &quot;fake-sec-config&quot;,
+            &quot;MASTER_INSTANCE_TYPE&quot;: &quot;r5.xlarge&quot;,
+            &quot;CORE_INSTANCE_TYPE&quot;: &quot;r5.2xlarge&quot;,
+            &quot;CORE_INSTANCE_COUNT&quot;: &quot;2&quot;,
+            &quot;TASK_INSTANCE_TYPE&quot;: &quot;r5.2xlarge&quot;,
+            &quot;TASK_INSTANCE_COUNT&quot;: &quot;2&quot;,
+            &quot;TASK_SPOT_BID_PRICE&quot;: &quot;0.20&quot;,
+            &quot;SCRIPT_S3_PATH&quot;: &quot;s3://raw-bucket/scripts/training_job.py&quot;,
+            &quot;SALTING_SCRIPT_S3_PATH&quot;: &quot;s3://raw-bucket/scripts/salting.py&quot;,
+            &quot;TRAIN_MODEL_S3_PATH&quot;: &quot;s3://raw-bucket/scripts/train_model.py&quot;,
+            &quot;BOOTSTRAP_S3_PATH&quot;: &quot;s3://raw-bucket/scripts/emr_bootstrap.sh&quot;,
+            &quot;RAW_BUCKET&quot;: &quot;raw-bucket&quot;,
+            &quot;PROCESSED_BUCKET&quot;: &quot;processed-bucket&quot;,
+            &quot;MODEL_BUCKET&quot;: &quot;model-bucket&quot;,
         }
     )
     args = build_run_job_flow_args()
-    assert args["Instances"]["InstanceGroups"][2]["Market"] == "SPOT"
-    assert args["Instances"]["KeepJobFlowAliveWhenNoSteps"] is False
-    assert args["Steps"][0]["HadoopJarStep"]["Args"][3] == "s3://raw-bucket/scripts/training_job.py"
-    print("training_trigger handler self-check passed")
+    assert args[&quot;Instances&quot;][&quot;InstanceGroups&quot;][2][&quot;Market&quot;] == &quot;SPOT&quot;
+    assert args[&quot;Instances&quot;][&quot;KeepJobFlowAliveWhenNoSteps&quot;] is False
+    assert len(args[&quot;Steps&quot;]) == 2, &quot;expected staging + train_model steps&quot;
+    assert &quot;--py-files&quot; in args[&quot;Steps&quot;][0][&quot;HadoopJarStep&quot;][&quot;Args&quot;]
+    assert args[&quot;Steps&quot;][1][&quot;HadoopJarStep&quot;][&quot;Args&quot;][3] == &quot;s3://raw-bucket/scripts/train_model.py&quot;
+    assert args[&quot;BootstrapActions&quot;][0][&quot;ScriptBootstrapAction&quot;][&quot;Path&quot;] == &quot;s3://raw-bucket/scripts/emr_bootstrap.sh&quot;
+    print(&quot;training_trigger handler self-check passed:&quot;, len(args[&quot;Steps&quot;]), &quot;steps&quot;)
 </code></pre>
   <p>
     The job it launches does the actual feature engineering and training:
@@ -828,113 +1020,145 @@ if __name__ == "__main__":
     a JVM at inference time.
   </p>
   <div class="filename">spark/training_job.py</div>
-  <pre><code>"""Batch: read the S3 data lake (raw + processed/parquet), join user/device/
-merchant history, stage features via CTE-style SQL, train a fraud model
-with Spark MLlib, export it via MLeap, write the new model version to S3.
+  <pre><code>&quot;&quot;&quot;Nightly feature staging (Spark): read the S3 data lake (raw + processed
+zones), build the training feature set via CTEs and window functions —
+30-day user history percentiles, merchant chargeback risk — and write the
+result to S3 as Parquet for spark/train_model.py to train against.
 
-Skeleton: the SQL staging + MLlib training shape is real and runnable on
-EMR. MLeap export requires the mleap-spark JAR on the cluster classpath
-(added via --packages at spark-submit time in a real deployment) — the
-export call here is written against that API but not exercised in the
-self-check, since pulling the JAR is out of scope for a local check.
-"""
+Per FINSEC-FRAUD-RT-01. The merchant join is skewed by high-volume
+merchants, so it goes through spark/salting.py&#x27;s salted_join instead of a
+plain join. Model training itself lives in train_model.py, not here — this
+file only does the Spark-side SQL/feature engineering; training is plain
+pandas + native XGBoost (see train_model.py for why).
+&quot;&quot;&quot;
 
 import argparse
 import sys
 
-FEATURE_STAGING_SQL = """
-WITH user_amount_pctile AS (
-    SELECT user_id, amount,
-           percent_rank() OVER (PARTITION BY user_id ORDER BY amount) AS amount_pctile
+USER_HISTORY_SQL = &quot;&quot;&quot;
+WITH UserHistoricalStats AS (
+    SELECT
+        user_id,
+        COUNT(transaction_id) as total_tx_30d,
+        AVG(amount) as avg_tx_amount_30d,
+        percentile_approx(amount, 0.90) as p90_amount_30d
     FROM transactions
-),
-device_recent_counts AS (
-    SELECT device_id, COUNT(*) AS txn_count_5m
-    FROM transactions
-    WHERE txn_timestamp >= current_timestamp() - INTERVAL 5 MINUTES
-    GROUP BY device_id
+    WHERE event_date &gt;= date_sub(current_date(), 30)
+    GROUP BY user_id
 )
+SELECT * FROM UserHistoricalStats
+&quot;&quot;&quot;
+
+MERCHANT_RISK_SQL = &quot;&quot;&quot;
+WITH MerchantRiskProfile AS (
+    SELECT
+        merchant_id,
+        SUM(CASE WHEN is_chargeback THEN 1 ELSE 0 END) / COUNT(*) as chargeback_rate
+    FROM merchants
+    GROUP BY merchant_id
+)
+SELECT * FROM MerchantRiskProfile
+&quot;&quot;&quot;
+
+FEATURE_ASSEMBLY_SQL = &quot;&quot;&quot;
 SELECT
     t.transaction_id,
     t.user_id,
-    t.device_id,
+    t.merchant_id,
     t.amount,
-    p.amount_pctile,
-    COALESCE(d.txn_count_5m, 0) AS device_txn_count_5m,
-    CASE WHEN p.amount_pctile > 0.9 THEN 1 ELSE 0 END AS is_high_percentile_amount
-FROM transactions t
-LEFT JOIN user_amount_pctile p ON t.transaction_id = p.user_id
-LEFT JOIN device_recent_counts d ON t.device_id = d.device_id
-"""
+    COALESCE(u.avg_tx_amount_30d, 0) as user_avg_amount_30d,
+    CASE
+        WHEN t.amount &gt; u.p90_amount_30d THEN 1
+        ELSE 0
+    END as is_above_p90
+FROM raw_landing t
+LEFT JOIN user_historical_stats u ON t.user_id = u.user_id
+&quot;&quot;&quot;
 
 
-def build_feature_query(spark, transactions_df):
-    """Pure-ish transform: registers the transactions view and runs the
-    staging SQL. Separated from I/O so the SQL itself is testable."""
-    transactions_df.createOrReplaceTempView("transactions")
-    return spark.sql(FEATURE_STAGING_SQL)
+def build_user_historical_stats(spark, transactions_df):
+    &quot;&quot;&quot;Pure-ish transform: 30-day per-user history (count, avg, p90).
+    Separated from I/O so the SQL itself is testable.&quot;&quot;&quot;
+    transactions_df.createOrReplaceTempView(&quot;transactions&quot;)
+    return spark.sql(USER_HISTORY_SQL)
 
 
-def train_model(feature_df):
-    from pyspark.ml.classification import LogisticRegression
-    from pyspark.ml.feature import VectorAssembler
-
-    assembler = VectorAssembler(
-        inputCols=["amount", "amount_pctile", "device_txn_count_5m", "is_high_percentile_amount"],
-        outputCol="features",
-    )
-    training_data = assembler.transform(feature_df).withColumnRenamed("is_high_percentile_amount", "label")
-    return LogisticRegression(featuresCol="features", labelCol="label").fit(training_data)
+def build_merchant_risk_profile(spark, merchants_df):
+    &quot;&quot;&quot;Pure-ish transform: merchant chargeback rate.&quot;&quot;&quot;
+    merchants_df.createOrReplaceTempView(&quot;merchants&quot;)
+    return spark.sql(MERCHANT_RISK_SQL)
 
 
-def export_mleap(model, feature_df, model_bucket):
-    """Export the fitted pipeline to an MLeap bundle in S3 so the scoring
-    Lambda can load it without a JVM/Spark dependency at inference time."""
-    from mleap.pyspark.spark_support import SimpleSparkSerializer  # noqa: F401
+def build_feature_set(spark, raw_landing_df, user_historical_stats_df, merchant_risk_df):
+    &quot;&quot;&quot;Assembles the final training feature set: raw transactions joined
+    against user history (plain join, not skewed) and merchant risk
+    (salted join, skewed by high-volume merchants).&quot;&quot;&quot;
+    from salting import salted_join
 
-    model.serializeToBundle(f"jar:file:/tmp/model.zip", feature_df)
-    import boto3
+    raw_landing_df.createOrReplaceTempView(&quot;raw_landing&quot;)
+    user_historical_stats_df.createOrReplaceTempView(&quot;user_historical_stats&quot;)
+    assembled = spark.sql(FEATURE_ASSEMBLY_SQL)
 
-    boto3.client("s3").upload_file("/tmp/model.zip", model_bucket, "current/model.mleap")
+    return salted_join(assembled, merchant_risk_df, &quot;merchant_id&quot;).fillna({&quot;chargeback_rate&quot;: 0})
 
 
 def main(raw_bucket, processed_bucket, model_bucket):
     from pyspark.sql import SparkSession
 
-    spark = SparkSession.builder.appName("training-job").getOrCreate()
-    transactions_df = spark.read.parquet(f"s3://{processed_bucket}/features/")
+    spark = SparkSession.builder.appName(&quot;nightly-feature-job&quot;).getOrCreate()
 
-    feature_df = build_feature_query(spark, transactions_df)
-    model = train_model(feature_df)
-    export_mleap(model, feature_df, model_bucket)
+    transactions_df = spark.read.parquet(f&quot;s3://{processed_bucket}/processed/transactions/&quot;)
+    merchants_df = spark.read.parquet(f&quot;s3://{processed_bucket}/processed/merchants/&quot;)
+    raw_landing_df = spark.read.parquet(f&quot;s3://{raw_bucket}/&quot;)
+
+    user_historical_stats_df = build_user_historical_stats(spark, transactions_df)
+    merchant_risk_df = build_merchant_risk_profile(spark, merchants_df)
+    feature_set = build_feature_set(spark, raw_landing_df, user_historical_stats_df, merchant_risk_df)
+
+    feature_set.write.mode(&quot;overwrite&quot;).parquet(f&quot;s3://{processed_bucket}/training_features/&quot;)
 
 
-if __name__ == "__main__":
+if __name__ == &quot;__main__&quot;:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--raw-bucket")
-    parser.add_argument("--processed-bucket")
-    parser.add_argument("--model-bucket")
+    parser.add_argument(&quot;--raw-bucket&quot;)
+    parser.add_argument(&quot;--processed-bucket&quot;)
+    parser.add_argument(&quot;--model-bucket&quot;)
     args, _ = parser.parse_known_args()
 
     if args.raw_bucket and args.processed_bucket and args.model_bucket:
         main(args.raw_bucket, args.processed_bucket, args.model_bucket)
         sys.exit(0)
 
-    # Self-check: exercise the staging SQL against a tiny in-memory frame.
+    # Self-check: exercise the staging SQL against tiny in-memory frames.
     try:
         from pyspark.sql import SparkSession
 
-        spark = SparkSession.builder.master("local[1]").appName("selfcheck").getOrCreate()
-        data = [("txn-1", "u1", "d1", 100.0, "2026-08-12 10:00:00")]
-        df = spark.createDataFrame(data, ["transaction_id", "user_id", "device_id", "amount", "txn_timestamp"])
-        df = df.withColumn("txn_timestamp", df["txn_timestamp"].cast("timestamp"))
-        result = build_feature_query(spark, df)
-        assert "amount_pctile" in result.columns
-        print("training_job self-check passed:", result.columns)
+        spark = SparkSession.builder.master(&quot;local[1]&quot;).appName(&quot;selfcheck&quot;).getOrCreate()
+
+        txns = spark.createDataFrame(
+            [(&quot;txn-1&quot;, &quot;u1&quot;, 100.0, &quot;2026-08-01&quot;)],
+            [&quot;transaction_id&quot;, &quot;user_id&quot;, &quot;amount&quot;, &quot;event_date&quot;],
+        )
+        stats = build_user_historical_stats(spark, txns)
+        assert &quot;p90_amount_30d&quot; in stats.columns
+
+        merchants = spark.createDataFrame([(&quot;m1&quot;, True), (&quot;m1&quot;, False)], [&quot;merchant_id&quot;, &quot;is_chargeback&quot;])
+        risk = build_merchant_risk_profile(spark, merchants)
+        assert &quot;chargeback_rate&quot; in risk.columns
+
+        raw = spark.createDataFrame(
+            [(&quot;txn-1&quot;, &quot;u1&quot;, &quot;m1&quot;, 100.0)],
+            [&quot;transaction_id&quot;, &quot;user_id&quot;, &quot;merchant_id&quot;, &quot;amount&quot;],
+        )
+        feature_set = build_feature_set(spark, raw, stats, risk)
+        assert &quot;is_above_p90&quot; in feature_set.columns
+        assert &quot;chargeback_rate&quot; in feature_set.columns
+        print(&quot;training_job self-check passed:&quot;, feature_set.columns)
         spark.stop()
     except ImportError:
-        print("pyspark not installed — skipping runtime self-check (SQL text only).")
-        assert "amount_pctile" in FEATURE_STAGING_SQL
+        print(&quot;pyspark not installed — skipping runtime self-check (SQL text only).&quot;)
+        assert &quot;percentile_approx&quot; in USER_HISTORY_SQL
+        assert &quot;chargeback_rate&quot; in MERCHANT_RISK_SQL
 </code></pre>
 
   <h2 id="platform">Wiring it together: the platform module</h2>
